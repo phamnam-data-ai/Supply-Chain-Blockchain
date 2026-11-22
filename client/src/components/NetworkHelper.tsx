@@ -8,84 +8,99 @@ import deployments from '../deployments.json'
 export default function NetworkHelper() {
   const [showHelper, setShowHelper] = useState(false)
   const [currentNetwork, setCurrentNetwork] = useState<string>('')
+  const availableNetworks = Object.keys(deployments.networks)
+  const primaryNetwork = availableNetworks[0] ?? '1337'
 
   useEffect(() => {
     const checkNetwork = async () => {
       if (window.ethereum) {
         try {
-          const networkId = await window.ethereum.request({ method: 'eth_chainId' })
-          const chainId = parseInt(networkId, 16).toString()
+          const networkId = (await window.ethereum.request({ method: 'eth_chainId' })) as string
+          const chainId = Number.parseInt(networkId, 16).toString()
           setCurrentNetwork(chainId)
-          
-          // Show helper if NOT on a network where we have deployments
-          const availableNetworks = Object.keys(deployments.networks)
-          if (!availableNetworks.includes(chainId)) {
-            setShowHelper(true)
-          }
+
+          const deployedChains = Object.keys(deployments.networks)
+          setShowHelper(deployedChains.length > 0 && !deployedChains.includes(chainId))
         } catch (err) {
           console.error('Error checking network:', err)
         }
       }
     }
 
-    checkNetwork()
+    void checkNetwork()
 
     const handleChainChanged = () => window.location.reload()
     const handleAccountsChanged = () => window.location.reload()
 
-    // Listen for network/account changes
-    if (window.ethereum) {
-      window.ethereum.on('chainChanged', handleChainChanged)
-      window.ethereum.on('accountsChanged', handleAccountsChanged)
-    }
+    window.ethereum?.on?.('chainChanged', handleChainChanged)
+    window.ethereum?.on?.('accountsChanged', handleAccountsChanged)
 
     return () => {
-      if (window.ethereum) {
-        window.ethereum.removeListener('chainChanged', handleChainChanged)
-        window.ethereum.removeListener('accountsChanged', handleAccountsChanged)
-      }
+      window.ethereum?.removeListener?.('chainChanged', handleChainChanged)
+      window.ethereum?.removeListener?.('accountsChanged', handleAccountsChanged)
     }
   }, [])
 
-  const handleSwitchNetwork = async () => {
+  const handleSwitchNetwork = async (targetChainId: string) => {
     try {
-      // Switch to the first available network (usually 1337)
-      const availableNetworks = Object.keys(deployments.networks)
-      if (availableNetworks.length > 0) {
-        await switchToNetwork(availableNetworks[0])
-        setShowHelper(false)
-        window.location.reload()
-      }
-    } catch (err: any) {
-      showNotification(`Failed to switch network: ${err?.message || 'Unknown error'}`, 'error')
+      await switchToNetwork(targetChainId)
+      setShowHelper(false)
+      window.location.reload()
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Unknown error'
+      showNotification(`Failed to switch network: ${msg}`, 'error')
     }
   }
 
   if (!showHelper) return null
 
   return (
-    <div className="fixed top-4 right-4 bg-yellow-100 border-l-4 border-yellow-500 text-yellow-700 p-4 rounded-lg shadow-lg max-w-md z-50">
+    <div
+      role="status"
+      aria-live="polite"
+      className="fixed right-4 bottom-4 z-40 max-w-md rounded-xl border border-amber-500/40 border-l-4 border-l-amber-500 bg-amber-50 p-4 text-amber-900 shadow-lg dark:bg-amber-950/95 dark:text-amber-100"
+    >
       <div className="flex items-start">
-        <div className="flex-shrink-0">
-          <svg className="h-5 w-5 text-yellow-500" viewBox="0 0 20 20" fill="currentColor">
-            <path fillRule="evenodd" d="M8.257 3.099c.765-1.36 2.722-1.36 3.486 0l5.58 9.92c.75 1.334-.213 2.98-1.742 2.98H4.42c-1.53 0-2.493-1.646-1.743-2.98l5.58-9.92zM11 13a1 1 0 11-2 0 1 1 0 012 0zm-1-8a1 1 0 00-1 1v3a1 1 0 002 0V6a1 1 0 00-1-1z" clipRule="evenodd" />
+        <div className="shrink-0">
+          <svg aria-hidden="true" className="h-5 w-5 text-amber-500" viewBox="0 0 20 20" fill="currentColor">
+            <path
+              fillRule="evenodd"
+              d="M8.257 3.099c.765-1.36 2.722-1.36 3.486 0l5.58 9.92c.75 1.334-.213 2.98-1.742 2.98H4.42c-1.53 0-2.493-1.646-1.743-2.98l5.58-9.92zM11 13a1 1 0 11-2 0 1 1 0 012 0zm-1-8a1 1 0 00-1 1v3a1 1 0 002 0V6a1 1 0 00-1-1z"
+              clipRule="evenodd"
+            />
           </svg>
         </div>
         <div className="ml-3 flex-1">
-          <h3 className="text-sm font-medium">Wrong Network</h3>
-          <p className="mt-1 text-sm">
-            You&apos;re connected to network {currentNetwork || 'unknown'}. The contract is deployed on network 1337. Please switch to network 1337 or deploy the contract to network {currentNetwork}.
+          <h2 className="text-sm font-semibold">Wrong Network Detected</h2>
+          <p className="mt-1 text-xs leading-relaxed opacity-90">
+            Connected to chain ID <span className="font-mono font-semibold">{currentNetwork || 'unknown'}</span>, while
+            the contract is deployed on chain ID{' '}
+            <span className="font-mono font-semibold">{availableNetworks.join(', ')}</span>.
           </p>
-          <div className="mt-3">
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            {availableNetworks.map((netId) => (
+              <button
+                key={netId}
+                type="button"
+                onClick={() => handleSwitchNetwork(netId)}
+                className="rounded-md bg-amber-500 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-amber-600"
+              >
+                Switch to {netId}
+              </button>
+            ))}
+            {availableNetworks.length === 0 && (
+              <button
+                type="button"
+                onClick={() => handleSwitchNetwork(primaryNetwork)}
+                className="rounded-md bg-amber-500 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-amber-600"
+              >
+                Switch to {primaryNetwork}
+              </button>
+            )}
             <button
-              onClick={handleSwitchNetwork}
-              className="bg-yellow-500 hover:bg-yellow-600 text-white font-semibold py-2 px-4 rounded text-sm"
-            >
-              Switch to Network 1337
-            </button>
-            <button
+              type="button"
               onClick={() => setShowHelper(false)}
-              className="ml-2 text-yellow-700 hover:text-yellow-900 text-sm font-medium"
+              className="px-2 py-1 text-xs font-medium underline-offset-2 hover:underline"
             >
               Dismiss
             </button>
@@ -95,4 +110,3 @@ export default function NetworkHelper() {
     </div>
   )
 }
-

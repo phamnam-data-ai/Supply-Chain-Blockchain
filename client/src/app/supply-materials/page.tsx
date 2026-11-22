@@ -1,8 +1,9 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useCallback, useMemo } from 'react'
 import { useRouter } from 'next/navigation'
-import { loadWeb3, getActiveAccount, getContract } from '@/lib/web3'
+import { getActiveAccount, getContract } from '@/lib/web3'
+import { type ActorRoleFlags, getWalletRoleFlags } from '@/lib/contractUtils'
 import { parseTransactionError } from '@/lib/errorUtils'
 import { showNotification } from '@/components/Notification'
 import { DashboardPageShell } from '@/components/dashboard/page-shell'
@@ -18,29 +19,40 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
-import { type ProductRow, getStageBadgeClass, normalizeProduct } from '@/lib/supplyChain'
+import {
+  type ProductRow,
+  getStageBadgeClass,
+  normalizeProduct,
+  parseChainProductId,
+} from '@/lib/supplyChain'
 
 type ChainContract = Awaited<ReturnType<typeof getContract>>['contract']
 
-/** Trimmed digits-only base-10 id, must be a safe positive integer (matches on-chain product id). */
-function parseChainProductId(raw: string): number | null {
-  const t = raw.trim()
-  if (!/^\d+$/.test(t)) return null
-  const n = Number.parseInt(t, 10)
-  if (!Number.isSafeInteger(n) || n <= 0) return null
-  return n
+/** Determines which step (1..5, or 0 if already sold) comes next for a ProductRow. */
+function getNextStepForProduct(p: ProductRow | undefined): number {
+  if (!p) return 0
+  const stageNum = Number(p.stage)
+  if (stageNum === 0) return 1 // Created -> Step 1: Supplier handoff
+  if (stageNum === 1) return 2 // Processing -> Step 2: Producer processing
+  if (stageNum === 2) return 3 // InTransit -> Step 3: Distribution
+  if (stageNum === 3) {
+    return Number(p.sellerId) === 0 ? 4 : 5 // ForSale unlisted -> Step 4, listed -> Step 5
+  }
+  return 0 // Sold
 }
 
 export default function SupplyMaterials() {
   const router = useRouter()
   const [currentAccount, setCurrentAccount] = useState('')
+  const [walletRoles, setWalletRoles] = useState<ActorRoleFlags | null>(null)
   const [loader, setLoader] = useState(true)
+  const [isSubmitting, setIsSubmitting] = useState(false)
   const [supplyChain, setSupplyChain] = useState<ChainContract | null>(null)
   const [products, setProducts] = useState<{ [key: number]: ProductRow }>({})
   const [productStages, setProductStages] = useState<{ [key: number]: string }>({})
   const [productId, setProductId] = useState('')
 
-  async function loadBlockchainData() {
+  const loadBlockchainData = useCallback(async () => {
     try {
       setLoader(true)
       const { contract } = await getContract()
@@ -48,45 +60,67 @@ export default function SupplyMaterials() {
       setSupplyChain(contract)
       setCurrentAccount(account)
 
-      const productCount = Number(await contract.methods.productCtr().call())
+      const [productCountRaw, flags] = await Promise.all([
+        contract.methods.productCtr().call(),
+        getWalletRoleFlags(account),
+      ])
+      setWalletRoles(flags)
+
+      const productCount = Number(productCountRaw)
       const productsById: { [key: number]: ProductRow } = {}
       const stagesByProductId: { [key: number]: string } = {}
 
       for (let i = 0; i < productCount; i++) {
-        const raw = (await contract.methods.ProductStock(i + 1).call()) as Record<string, unknown>
-        productsById[i + 1] = normalizeProduct(raw)
-        stagesByProductId[i + 1] = await contract.methods.showStage(i + 1).call()
+        const id = i + 1
+        const raw = (await contract.methods.ProductStock(id).call()) as Record<string, unknown>
+        productsById[id] = normalizeProduct(raw)
+        stagesByProductId[id] = String(await contract.methods.showStage(id).call())
       }
 
       setProducts(productsById)
       setProductStages(stagesByProductId)
-      setLoader(false)
     } catch (err: unknown) {
       console.error('Error loading blockchain data:', err)
       const parsedError = parseTransactionError(err)
       showNotification(parsedError.message, 'error')
+    } finally {
       setLoader(false)
     }
-  }
+  }, [])
 
   useEffect(() => {
-    void loadWeb3()
     queueMicrotask(() => {
       void loadBlockchainData()
     })
-  }, [])
+  }, [loadBlockchainData])
 
-  const handleProductIdChange = (event: React.ChangeEvent<HTMLInputElement>) => {
-    setProductId(event.target.value)
-  }
+  const selectedChainId = parseChainProductId(productId)
+  const selectedProduct = selectedChainId ? products[selectedChainId] : undefined
+  const recommendedStep = getNextStepForProduct(selectedProduct)
 
-  const handleSupplyProduct = async (event: React.FormEvent) => {
+  const activeRoleLabels = useMemo(() => {
+    if (!walletRoles) return []
+    const list: string[] = []
+    if (walletRoles.isOwner) list.push('Owner')
+    if (walletRoles.isSupplier) list.push('Supplier')
+    if (walletRoles.isProducer) list.push('Producer')
+    if (walletRoles.isDistributor) list.push('Distributor')
+    if (walletRoles.isSeller) list.push('Seller')
+    return list
+  }, [walletRoles])
+
+  const runStageTx = async (
+    event: React.FormEvent,
+    methodName: 'supplyProduct' | 'processProduct' | 'distributeProduct' | 'listForSale' | 'markProductSold',
+    successMessage: string,
+  ) => {
     event.preventDefault()
     const chainId = parseChainProductId(productId)
     if (chainId === null) {
-      showNotification('Enter a positive whole-number product ID (digits only).', 'error')
+      showNotification('Enter or select a positive whole-number product ID.', 'error')
       return
     }
+    setIsSubmitting(true)
     try {
       if (!supplyChain) {
         showNotification('Contract not ready. Refresh the page.', 'error')
@@ -94,253 +128,90 @@ export default function SupplyMaterials() {
       }
       const account = await getActiveAccount()
       setCurrentAccount(account)
-      const receipt = await supplyChain.methods.supplyProduct(chainId).send({ from: account })
+      const receipt = await supplyChain.methods[methodName](chainId).send({ from: account })
       if (receipt) {
         void loadBlockchainData()
-        showNotification('Supplier step recorded.', 'success')
+        showNotification(successMessage, 'success')
       }
     } catch (err: unknown) {
       console.error('Transaction error:', err)
       const parsedError = parseTransactionError(err)
       showNotification(parsedError.message, 'error')
-    }
-  }
-
-  const handleProcessProduct = async (event: React.FormEvent) => {
-    event.preventDefault()
-    const chainId = parseChainProductId(productId)
-    if (chainId === null) {
-      showNotification('Enter a positive whole-number product ID (digits only).', 'error')
-      return
-    }
-    try {
-      if (!supplyChain) {
-        showNotification('Contract not ready. Refresh the page.', 'error')
-        return
-      }
-      const account = await getActiveAccount()
-      setCurrentAccount(account)
-      const receipt = await supplyChain.methods.processProduct(chainId).send({ from: account })
-      if (receipt) {
-        void loadBlockchainData()
-        showNotification('Producer step recorded.', 'success')
-      }
-    } catch (err: unknown) {
-      console.error('Transaction error:', err)
-      const parsedError = parseTransactionError(err)
-      showNotification(parsedError.message, 'error')
-    }
-  }
-
-  const handleDistributeProduct = async (event: React.FormEvent) => {
-    event.preventDefault()
-    const chainId = parseChainProductId(productId)
-    if (chainId === null) {
-      showNotification('Enter a positive whole-number product ID (digits only).', 'error')
-      return
-    }
-    try {
-      if (!supplyChain) {
-        showNotification('Contract not ready. Refresh the page.', 'error')
-        return
-      }
-      const account = await getActiveAccount()
-      setCurrentAccount(account)
-      const receipt = await supplyChain.methods.distributeProduct(chainId).send({ from: account })
-      if (receipt) {
-        void loadBlockchainData()
-        showNotification('Distributor step recorded.', 'success')
-      }
-    } catch (err: unknown) {
-      console.error('Transaction error:', err)
-      const parsedError = parseTransactionError(err)
-      showNotification(parsedError.message, 'error')
-    }
-  }
-
-  const handleListForSale = async (event: React.FormEvent) => {
-    event.preventDefault()
-    const chainId = parseChainProductId(productId)
-    if (chainId === null) {
-      showNotification('Enter a positive whole-number product ID (digits only).', 'error')
-      return
-    }
-    try {
-      if (!supplyChain) {
-        showNotification('Contract not ready. Refresh the page.', 'error')
-        return
-      }
-      const account = await getActiveAccount()
-      setCurrentAccount(account)
-      const receipt = await supplyChain.methods.listForSale(chainId).send({ from: account })
-      if (receipt) {
-        void loadBlockchainData()
-        showNotification('Seller listing recorded.', 'success')
-      }
-    } catch (err: unknown) {
-      console.error('Transaction error:', err)
-      const parsedError = parseTransactionError(err)
-      showNotification(parsedError.message, 'error')
-    }
-  }
-
-  const handleMarkProductSold = async (event: React.FormEvent) => {
-    event.preventDefault()
-    const chainId = parseChainProductId(productId)
-    if (chainId === null) {
-      showNotification('Enter a positive whole-number product ID (digits only).', 'error')
-      return
-    }
-    try {
-      if (!supplyChain) {
-        showNotification('Contract not ready. Refresh the page.', 'error')
-        return
-      }
-      const account = await getActiveAccount()
-      setCurrentAccount(account)
-      const receipt = await supplyChain.methods.markProductSold(chainId).send({ from: account })
-      if (receipt) {
-        void loadBlockchainData()
-        showNotification('Product marked as sold.', 'success')
-      }
-    } catch (err: unknown) {
-      console.error('Transaction error:', err)
-      const parsedError = parseTransactionError(err)
-      showNotification(parsedError.message, 'error')
+    } finally {
+      setIsSubmitting(false)
     }
   }
 
   if (loader) {
     return (
-      <div className="flex justify-center items-center min-h-screen bg-background">
+      <div className="flex min-h-screen items-center justify-center bg-background">
         <div className="text-center">
-          <div className="mx-auto mb-4 h-16 w-16 animate-spin rounded-full border-b-4 border-primary"></div>
-          <h1 className="text-2xl font-bold text-foreground">Loading...</h1>
+          <div className="mx-auto mb-4 h-16 w-16 animate-spin rounded-full border-b-4 border-primary" />
+          <p className="text-2xl font-bold text-foreground">Loading...</p>
         </div>
       </div>
     )
   }
 
+  const stepDescriptions: Record<number, string> = {
+    1: 'Step 1 — Supplier handoff (Supplier wallet)',
+    2: 'Step 2 — Producer processing (Producer wallet)',
+    3: 'Step 3 — Distribution (Distributor wallet)',
+    4: 'Step 4 — List for sale (Seller wallet)',
+    5: 'Step 5 — Mark as sold (Same Seller wallet)',
+  }
+
   return (
     <DashboardPageShell heading="Supply Materials" subheading="Advance products on chain">
       <div className="mx-auto max-w-6xl">
-        <div className="rounded-2xl border bg-card shadow-sm p-6 mb-6">
-          <div className="flex justify-between items-center mb-4">
+        <div className="mb-6 rounded-2xl border bg-card p-6 shadow-sm">
+          <div className="mb-4 flex items-center justify-between">
             <div className="flex items-center space-x-4">
               <div className="flex h-14 w-14 items-center justify-center rounded-xl bg-linear-to-br from-orange-500 to-red-500 shadow-lg">
-                <svg className="w-8 h-8 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <svg aria-hidden="true" className="h-8 w-8 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 10V3L4 14h7v7l9-11h-7z" />
                 </svg>
               </div>
               <div>
                 <h1 className="text-3xl font-bold text-foreground">Supply chain flow</h1>
-                <p className="text-muted-foreground text-sm">Run each stage with the wallet registered for that role</p>
+                <p className="text-sm text-muted-foreground">Click a product row below to select it, then run its next stage</p>
               </div>
             </div>
-            <Button variant="destructive" onClick={() => router.push('/')} className="flex items-center">
-              <svg className="mr-2 h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <Button type="button" variant="destructive" onClick={() => router.push('/')} className="flex items-center">
+              <svg aria-hidden="true" className="mr-2 h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6" />
               </svg>
               Home
             </Button>
           </div>
-          <div className="text-xs text-muted-foreground font-mono">
-            Account: {currentAccount}
+          <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+            <span className="font-mono">Account: {currentAccount}</span>
+            <span className="hidden sm:inline">·</span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="font-medium text-foreground">Your roles:</span>
+              {activeRoleLabels.length > 0 ? (
+                activeRoleLabels.map((r) => (
+                  <Badge key={r} variant="secondary" className="text-[11px]">
+                    {r}
+                  </Badge>
+                ))
+              ) : (
+                <span>None registered</span>
+              )}
+            </div>
           </div>
         </div>
 
         <Card className="mb-6 shadow-sm">
-          <CardHeader>
-            <CardTitle>Process overview</CardTitle>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            <p className="text-sm text-muted-foreground">
-              <span className="font-semibold text-foreground">Pipeline visibility:</span> steps 1–5 are all shown on this
-              screen to every participant. On-chain, only the wallet registered for each step&apos;s role can submit that
-              transaction.
-            </p>
-            <div className="flex flex-wrap items-center justify-center gap-2 md:gap-4 p-6 rounded-xl border bg-muted/40">
-              <div className="flex flex-col items-center">
-                <div className="w-12 h-12 bg-blue-500 rounded-full flex items-center justify-center text-white font-bold shadow-lg">
-                  1
-                </div>
-                <span className="text-xs mt-2 text-center font-semibold text-foreground">Created</span>
-              </div>
-              <svg className="w-6 h-6 text-muted-foreground" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7" />
-              </svg>
-              <div className="flex flex-col items-center">
-                <div className="w-12 h-12 bg-green-500 rounded-full flex items-center justify-center text-white font-bold shadow-lg">
-                  <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M20 7l-8-4-8 4m16 0l-8 4m8-4v10l-8 4m0-10L4 7m8 4v10M4 7v10l8 4" />
-                  </svg>
-                </div>
-                <span className="text-xs mt-2 text-center font-semibold text-foreground">Supplier</span>
-              </div>
-              <svg className="w-6 h-6 text-muted-foreground" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7" />
-              </svg>
-              <div className="flex flex-col items-center">
-                <div className="w-12 h-12 bg-yellow-500 rounded-full flex items-center justify-center text-white font-bold shadow-lg">
-                  <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19.428 15.428a2 2 0 00-1.022-.547l-2.387-.477a6 6 0 00-3.86.517l-.318.158a6 6 0 01-3.86.517L6.05 15.21a2 2 0 00-1.806.547M8 4h8l-1 1v5.172a2 2 0 00.586 1.414l5 5c1.26 1.26.367 3.414-1.415 3.414H4.828c-1.782 0-2.674-2.154-1.414-3.414l5-5A2 2 0 009 10.172V5L8 4z" />
-                  </svg>
-                </div>
-                <span className="text-xs mt-2 text-foreground font-semibold text-center">Producer</span>
-              </div>
-              <svg className="w-6 h-6 text-muted-foreground" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7" />
-              </svg>
-              <div className="flex flex-col items-center">
-                <div className="w-12 h-12 bg-purple-500 rounded-full flex items-center justify-center text-white font-bold shadow-lg">
-                  <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4" />
-                  </svg>
-                </div>
-                <span className="text-xs mt-2 text-foreground font-semibold text-center">Distribute</span>
-              </div>
-              <svg className="w-6 h-6 text-muted-foreground" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7" />
-              </svg>
-              <div className="flex flex-col items-center">
-                <div className="w-12 h-12 bg-orange-500 rounded-full flex items-center justify-center text-white font-bold shadow-lg">
-                  <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M16 11V7a4 4 0 00-8 0v4M5 9h14l1 12H4L5 9z" />
-                  </svg>
-                </div>
-                <span className="text-xs mt-2 text-center font-semibold text-foreground">Seller</span>
-              </div>
-              <svg className="w-6 h-6 text-muted-foreground" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7" />
-              </svg>
-              <div className="flex flex-col items-center">
-                <div className="w-12 h-12 bg-gray-600 rounded-full flex items-center justify-center text-white font-bold shadow-lg">
-                  <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
-                  </svg>
-                </div>
-                <span className="text-xs mt-2 text-foreground font-semibold text-center">Sold</span>
-              </div>
-            </div>
-          </CardContent>
-        </Card>
-
-        <Card className="mb-6 shadow-sm">
           <CardHeader className="flex flex-row items-center justify-between">
-            <CardTitle className="text-2xl font-bold text-foreground flex items-center">
-              <svg className="w-6 h-6 mr-2 text-orange-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2" />
-              </svg>
+            <CardTitle className="flex items-center text-2xl font-bold text-foreground">
               Products
             </CardTitle>
             <Badge variant="secondary">Total: {Object.keys(products).length}</Badge>
           </CardHeader>
           <CardContent>
             {Object.keys(products).length === 0 ? (
-              <div className="text-center py-12">
-                <svg className="w-16 h-16 text-muted-foreground mx-auto mb-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M20 13V6a2 2 0 00-2-2H6a2 2 0 00-2 2v7m16 0v5a2 2 0 01-2 2H6a2 2 0 01-2-2v-5m16 0h-2.586a1 1 0 00-.707.293l-2.414 2.414a1 1 0 01-.707.293h-3.172a1 1 0 01-.707-.293l-2.414-2.414A1 1 0 006.586 13H4" />
-                </svg>
+              <div className="py-12 text-center">
                 <p className="text-lg text-muted-foreground">No products yet</p>
                 <p className="mt-2 text-sm text-muted-foreground">Create one from Order Materials</p>
               </div>
@@ -352,23 +223,38 @@ export default function SupplyMaterials() {
                     <TableHead>Name</TableHead>
                     <TableHead>Description</TableHead>
                     <TableHead>Current stage</TableHead>
+                    <TableHead>Select</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
                   {Object.keys(products).map((key) => {
                     const chainProductId = Number.parseInt(key, 10)
                     const stage = productStages[chainProductId]
+                    const isSelected = selectedChainId === chainProductId
                     return (
-                      <TableRow key={key}>
-                        <TableCell className="font-medium">
-                          <div className="flex items-center">
-                            <span className="font-semibold">{products[chainProductId].id}</span>
-                          </div>
-                        </TableCell>
-                        <TableCell>{products[chainProductId].name}</TableCell>
-                        <TableCell>{products[chainProductId].description}</TableCell>
+                      <TableRow
+                        key={key}
+                        onClick={() => setProductId(String(chainProductId))}
+                        className={`cursor-pointer transition-colors hover:bg-muted/50 ${isSelected ? 'bg-primary/5' : ''}`}
+                      >
+                        <TableCell className="font-semibold">{products[chainProductId].id}</TableCell>
+                        <TableCell className="font-medium">{products[chainProductId].name}</TableCell>
+                        <TableCell className="max-w-xs truncate">{products[chainProductId].description}</TableCell>
                         <TableCell>
                           <Badge className={getStageBadgeClass(stage)}>{stage}</Badge>
+                        </TableCell>
+                        <TableCell>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant={isSelected ? 'default' : 'outline'}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              setProductId(String(chainProductId))
+                            }}
+                          >
+                            {isSelected ? 'Selected' : 'Select'}
+                          </Button>
                         </TableCell>
                       </TableRow>
                     )
@@ -381,195 +267,186 @@ export default function SupplyMaterials() {
 
         <Card className="mb-6 shadow-sm">
           <CardHeader>
-            <CardTitle>Product ID</CardTitle>
+            <CardTitle>Selected Product ID</CardTitle>
           </CardHeader>
-          <CardContent className="space-y-2">
-            <p className="text-sm text-muted-foreground">
-              Enter the on-chain product ID once (whole number). Each step sends a transaction for this ID and must
-              match the contract stage and your wallet role.
-            </p>
+          <CardContent className="space-y-3">
+            <label htmlFor="supply-product-id" className="block text-sm text-muted-foreground">
+              Click a product above or enter the on-chain product ID (whole number):
+            </label>
             <Input
+              id="supply-product-id"
               type="text"
               inputMode="numeric"
               pattern="[0-9]*"
               value={productId}
-              onChange={handleProductIdChange}
+              onChange={(e) => setProductId(e.target.value)}
               placeholder="e.g. 1"
               className="max-w-md"
             />
+            {selectedProduct && (
+              <div className="rounded-lg border bg-muted/40 p-3 text-sm">
+                <span className="font-semibold text-foreground">
+                  #{selectedProduct.id} — {selectedProduct.name}
+                </span>{' '}
+                <span className="text-muted-foreground">({productStages[selectedChainId!]})</span>
+                <p className="mt-1 text-xs font-medium text-primary">
+                  {recommendedStep > 0
+                    ? `Recommended next action: ${stepDescriptions[recommendedStep]}`
+                    : '✓ This product has completed all stages (Sold).'}
+                </p>
+              </div>
+            )}
           </CardContent>
         </Card>
 
         <div className="space-y-6">
-          <div className="rounded-2xl border border-blue-500/30 bg-blue-500/10 p-6 shadow-sm dark:bg-blue-500/15">
+          {/* Step 1 */}
+          <div
+            className={`rounded-2xl border p-6 shadow-sm transition-all ${
+              recommendedStep === 1
+                ? 'border-blue-500 bg-blue-500/15 ring-2 ring-blue-500/40'
+                : 'border-blue-500/30 bg-blue-500/10 dark:bg-blue-500/15'
+            }`}
+          >
             <div className="mb-4 flex items-center">
-              <div className="mr-4 flex h-12 w-12 items-center justify-center rounded-xl bg-blue-500 shadow-lg">
-                <svg className="h-7 w-7 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M20 7l-8-4-8 4m16 0l-8 4m8-4v10l-8 4m0-10L4 7m8 4v10M4 7v10l8 4" />
-                </svg>
+              <div className="mr-4 flex h-12 w-12 items-center justify-center rounded-xl bg-blue-500 text-white shadow-lg font-bold">
+                1
               </div>
               <div className="flex-1">
-                <h5 className="text-xl font-bold text-foreground">Step 1: Supplier handoff</h5>
-                <p className="mt-1 text-sm text-muted-foreground">
-                  Registered supplier · Created → Processing
-                </p>
-                <div className="mt-3 space-y-2 border-t border-blue-500/20 pt-3 text-xs text-muted-foreground">
-                  <p>
-                    <span className="font-semibold text-foreground">Action by:</span> Supplier
-                  </p>
-                  <p>
-                    <span className="font-semibold text-foreground">Who sees it:</span> Everyone on this page; only a
-                    registered supplier can press the button.
-                  </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-xl font-bold text-foreground">Step 1: Supplier handoff</h2>
+                  {recommendedStep === 1 && <Badge>Next Step</Badge>}
                 </div>
+                <p className="mt-1 text-sm text-muted-foreground">Registered supplier · Created → Processing</p>
               </div>
-              <div className="rounded-full bg-blue-500 px-3 py-1 text-xs font-bold text-white">1</div>
             </div>
-            <form onSubmit={handleSupplyProduct} className="flex gap-3">
-              <Button type="submit" className="flex items-center px-8 py-3">
-                <svg className="mr-2 h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
-                </svg>
+            <form
+              onSubmit={(e) => runStageTx(e, 'supplyProduct', 'Supplier step recorded.')}
+              className="flex gap-3"
+            >
+              <Button type="submit" disabled={isSubmitting} className="px-8 py-3">
                 Record supplier
               </Button>
             </form>
           </div>
 
-          <div className="rounded-2xl border border-green-500/30 bg-green-500/10 p-6 shadow-sm dark:bg-green-500/15">
+          {/* Step 2 */}
+          <div
+            className={`rounded-2xl border p-6 shadow-sm transition-all ${
+              recommendedStep === 2
+                ? 'border-green-500 bg-green-500/15 ring-2 ring-green-500/40'
+                : 'border-green-500/30 bg-green-500/10 dark:bg-green-500/15'
+            }`}
+          >
             <div className="mb-4 flex items-center">
-              <div className="mr-4 flex h-12 w-12 items-center justify-center rounded-xl bg-green-500 shadow-lg">
-                <svg className="h-7 w-7 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19.428 15.428a2 2 0 00-1.022-.547l-2.387-.477a6 6 0 00-3.86.517l-.318.158a6 6 0 01-3.86.517L6.05 15.21a2 2 0 00-1.806.547M8 4h8l-1 1v5.172a2 2 0 00.586 1.414l5 5c1.26 1.26.367 3.414-1.415 3.414H4.828c-1.782 0-2.674-2.154-1.414-3.414l5-5A2 2 0 009 10.172V5L8 4z" />
-                </svg>
+              <div className="mr-4 flex h-12 w-12 items-center justify-center rounded-xl bg-green-500 text-white shadow-lg font-bold">
+                2
               </div>
               <div className="flex-1">
-                <h5 className="text-xl font-bold text-foreground">Step 2: Producer processing</h5>
-                <p className="mt-1 text-sm text-muted-foreground">Registered producer · Processing → In transit</p>
-                <div className="mt-3 space-y-2 border-t border-green-500/20 pt-3 text-xs text-muted-foreground">
-                  <p>
-                    <span className="font-semibold text-foreground">Action by:</span> Producer
-                  </p>
-                  <p>
-                    <span className="font-semibold text-foreground">Who sees it:</span> Everyone on this page; only a
-                    registered producer can press the button.
-                  </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-xl font-bold text-foreground">Step 2: Producer processing</h2>
+                  {recommendedStep === 2 && <Badge>Next Step</Badge>}
                 </div>
+                <p className="mt-1 text-sm text-muted-foreground">Registered producer · Processing → In transit</p>
               </div>
-              <div className="rounded-full bg-green-500 px-3 py-1 text-xs font-bold text-white">2</div>
             </div>
-            <form onSubmit={handleProcessProduct} className="flex gap-3">
-              <Button type="submit" className="flex items-center px-8 py-3">
-                <svg className="mr-2 h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
-                </svg>
+            <form
+              onSubmit={(e) => runStageTx(e, 'processProduct', 'Producer step recorded.')}
+              className="flex gap-3"
+            >
+              <Button type="submit" disabled={isSubmitting} className="px-8 py-3">
                 Record producer
               </Button>
             </form>
           </div>
 
-          <div className="rounded-2xl border border-purple-500/30 bg-purple-500/10 p-6 shadow-sm dark:bg-purple-500/15">
+          {/* Step 3 */}
+          <div
+            className={`rounded-2xl border p-6 shadow-sm transition-all ${
+              recommendedStep === 3
+                ? 'border-purple-500 bg-purple-500/15 ring-2 ring-purple-500/40'
+                : 'border-purple-500/30 bg-purple-500/10 dark:bg-purple-500/15'
+            }`}
+          >
             <div className="mb-4 flex items-center">
-              <div className="mr-4 flex h-12 w-12 items-center justify-center rounded-xl bg-purple-500 shadow-lg">
-                <svg className="h-7 w-7 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4" />
-                </svg>
+              <div className="mr-4 flex h-12 w-12 items-center justify-center rounded-xl bg-purple-500 text-white shadow-lg font-bold">
+                3
               </div>
               <div className="flex-1">
-                <h5 className="text-xl font-bold text-foreground">Step 3: Distribution</h5>
-                <p className="mt-1 text-sm text-muted-foreground">Registered distributor · In transit → For sale</p>
-                <div className="mt-3 space-y-2 border-t border-purple-500/20 pt-3 text-xs text-muted-foreground">
-                  <p>
-                    <span className="font-semibold text-foreground">Action by:</span> Distributor
-                  </p>
-                  <p>
-                    <span className="font-semibold text-foreground">Who follows this:</span> Distributor controls the
-                    move · Producer tracks outgoing goods ·{' '}
-                    <span className="font-semibold text-foreground">Seller — waiting for delivery (critical)</span>
-                  </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-xl font-bold text-foreground">Step 3: Distribution</h2>
+                  {recommendedStep === 3 && <Badge>Next Step</Badge>}
                 </div>
-                <div className="mt-3 rounded-lg border border-amber-500/50 bg-amber-500/15 px-3 py-2.5 dark:bg-amber-500/20">
-                  <p className="text-xs font-semibold text-foreground">Seller visibility</p>
-                  <p className="mt-1 text-xs text-muted-foreground">
-                    Sellers should treat this step as the handoff before listing: watch it closely so you know when
-                    goods are in the &quot;for sale&quot; lane on-chain.
-                  </p>
-                </div>
+                <p className="mt-1 text-sm text-muted-foreground">Registered distributor · In transit → For sale (Unlisted)</p>
               </div>
-              <div className="rounded-full bg-purple-500 px-3 py-1 text-xs font-bold text-white">3</div>
             </div>
-            <form onSubmit={handleDistributeProduct} className="flex gap-3">
-              <Button type="submit" className="flex items-center px-8 py-3">
-                <svg className="mr-2 h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
-                </svg>
+            <form
+              onSubmit={(e) => runStageTx(e, 'distributeProduct', 'Distributor step recorded.')}
+              className="flex gap-3"
+            >
+              <Button type="submit" disabled={isSubmitting} className="px-8 py-3">
                 Record distributor
               </Button>
             </form>
           </div>
 
-          <div className="rounded-2xl border border-orange-500/30 bg-orange-500/10 p-6 shadow-sm dark:bg-orange-500/15">
+          {/* Step 4 */}
+          <div
+            className={`rounded-2xl border p-6 shadow-sm transition-all ${
+              recommendedStep === 4
+                ? 'border-orange-500 bg-orange-500/15 ring-2 ring-orange-500/40'
+                : 'border-orange-500/30 bg-orange-500/10 dark:bg-orange-500/15'
+            }`}
+          >
             <div className="mb-4 flex items-center">
-              <div className="mr-4 flex h-12 w-12 items-center justify-center rounded-xl bg-orange-500 shadow-lg">
-                <svg className="h-7 w-7 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M16 11V7a4 4 0 00-8 0v4M5 9h14l1 12H4L5 9z" />
-                </svg>
+              <div className="mr-4 flex h-12 w-12 items-center justify-center rounded-xl bg-orange-500 text-white shadow-lg font-bold">
+                4
               </div>
               <div className="flex-1">
-                <h5 className="text-xl font-bold text-foreground">Step 4: List for sale</h5>
-                <p className="mt-1 text-sm text-muted-foreground">
-                  Registered seller · records listing (stage stays For sale)
-                </p>
-                <div className="mt-3 space-y-2 border-t border-orange-500/20 pt-3 text-xs text-muted-foreground">
-                  <p>
-                    <span className="font-semibold text-foreground">Action by:</span> Seller
-                  </p>
-                  <p>
-                    <span className="font-semibold text-foreground">Who sees it:</span> Seller creates the listing;
-                    distributor and producer may optionally monitor. This is when the product becomes visible to buyers if
-                    your storefront or explorer reads from the chain.
-                  </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-xl font-bold text-foreground">Step 4: List for sale</h2>
+                  {recommendedStep === 4 && <Badge>Next Step</Badge>}
                 </div>
+                <p className="mt-1 text-sm text-muted-foreground">
+                  Registered seller · claims listing on-chain (cannot be overwritten once listed)
+                </p>
               </div>
-              <div className="rounded-full bg-orange-500 px-3 py-1 text-xs font-bold text-white">4</div>
             </div>
-            <form onSubmit={handleListForSale} className="flex gap-3">
-              <Button type="submit" className="flex items-center px-8 py-3">
-                <svg className="mr-2 h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
-                </svg>
+            <form
+              onSubmit={(e) => runStageTx(e, 'listForSale', 'Seller listing recorded.')}
+              className="flex gap-3"
+            >
+              <Button type="submit" disabled={isSubmitting} className="px-8 py-3">
                 List for sale
               </Button>
             </form>
           </div>
 
-          <div className="rounded-2xl border border-red-500/30 bg-red-500/10 p-6 shadow-sm dark:bg-red-500/15">
+          {/* Step 5 */}
+          <div
+            className={`rounded-2xl border p-6 shadow-sm transition-all ${
+              recommendedStep === 5
+                ? 'border-red-500 bg-red-500/15 ring-2 ring-red-500/40'
+                : 'border-red-500/30 bg-red-500/10 dark:bg-red-500/15'
+            }`}
+          >
             <div className="mb-4 flex items-center">
-              <div className="mr-4 flex h-12 w-12 items-center justify-center rounded-xl bg-red-500 shadow-lg">
-                <svg className="h-7 w-7 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
-                </svg>
+              <div className="mr-4 flex h-12 w-12 items-center justify-center rounded-xl bg-red-500 text-white shadow-lg font-bold">
+                5
               </div>
               <div className="flex-1">
-                <h5 className="text-xl font-bold text-foreground">Step 5: Mark sold</h5>
-                <p className="mt-1 text-sm text-muted-foreground">Same seller who listed · For sale → Sold</p>
-                <div className="mt-3 space-y-2 border-t border-red-500/20 pt-3 text-xs text-muted-foreground">
-                  <p>
-                    <span className="font-semibold text-foreground">Action by:</span> Seller (same wallet that listed)
-                  </p>
-                  <p>
-                    <span className="font-semibold text-foreground">Who sees it:</span> Seller submits the final move;
-                    supplier, producer, distributor, and seller all use this milestone for tracking. Customers can verify
-                    the outcome if you publish transparency links or IDs.
-                  </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-xl font-bold text-foreground">Step 5: Mark sold</h2>
+                  {recommendedStep === 5 && <Badge>Next Step</Badge>}
                 </div>
+                <p className="mt-1 text-sm text-muted-foreground">Same seller who listed · For sale → Sold</p>
               </div>
-              <div className="rounded-full bg-red-500 px-3 py-1 text-xs font-bold text-white">5</div>
             </div>
-            <form onSubmit={handleMarkProductSold} className="flex gap-3">
-              <Button type="submit" className="flex items-center px-8 py-3">
-                <svg className="mr-2 h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
-                </svg>
+            <form
+              onSubmit={(e) => runStageTx(e, 'markProductSold', 'Product marked as sold.')}
+              className="flex gap-3"
+            >
+              <Button type="submit" disabled={isSubmitting} className="px-8 py-3">
                 Mark as sold
               </Button>
             </form>

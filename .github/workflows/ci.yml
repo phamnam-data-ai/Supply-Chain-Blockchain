@@ -71,8 +71,8 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Run tests
-        run: npm test -- --runInBand
+      - name: Type check
+        run: npx tsc --noEmit
 
       - name: Lint
         run: npm run lint

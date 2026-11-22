@@ -7,7 +7,7 @@ async function main() {
 
   const [deployer] = await ethers.getSigners()
   console.log('Deploying with account:', deployer.address)
-  
+
   const balance = await ethers.provider.getBalance(deployer.address)
   console.log('Account balance:', ethers.formatEther(balance), 'ETH')
 
@@ -29,18 +29,34 @@ async function main() {
 
   // Update deployments.json
   const deploymentsPath = path.join(__dirname, '../../client/src/deployments.json')
-  const deployments = JSON.parse(fs.readFileSync(deploymentsPath, 'utf8'))
+  const deployments = fs.existsSync(deploymentsPath)
+    ? JSON.parse(fs.readFileSync(deploymentsPath, 'utf8'))
+    : { networks: {} }
 
+  if (!deployments.networks) {
+    deployments.networks = {}
+  }
   if (!deployments.networks[chainId]) {
     deployments.networks[chainId] = {}
   }
 
   deployments.networks[chainId].SupplyChain = {
-    address: address,
+    address,
   }
 
-  fs.writeFileSync(deploymentsPath, JSON.stringify(deployments, null, 2))
+  fs.writeFileSync(deploymentsPath, JSON.stringify(deployments, null, 2) + '\n')
   console.log('Deployment info saved to client/src/deployments.json')
+
+  // Sync public artifact copy if present
+  const srcArtifact = path.join(
+    __dirname,
+    '../../client/src/artifacts/contracts/SupplyChain.sol/SupplyChain.json',
+  )
+  const publicArtifact = path.join(__dirname, '../../client/public/artifacts/SupplyChain.json')
+  if (fs.existsSync(srcArtifact) && fs.existsSync(path.dirname(publicArtifact))) {
+    fs.copyFileSync(srcArtifact, publicArtifact)
+    console.log('Artifact synced to client/public/artifacts/SupplyChain.json')
+  }
 }
 
 main()
@@ -49,4 +65,3 @@ main()
     console.error(error)
     process.exit(1)
   })
-

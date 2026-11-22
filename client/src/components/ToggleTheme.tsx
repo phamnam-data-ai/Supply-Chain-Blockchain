@@ -5,33 +5,18 @@ import { useTheme } from 'next-themes';
 import { Button } from './ui/button';
 
 export default function ThemeToggler() {
-  const { theme, setTheme } = useTheme();
-
-  const switchTheme = () => {
-    switch (theme) {
-      case 'light':
-        setTheme('dark');
-        break;
-      case 'dark':
-        setTheme('light');
-        break;
-      default:
-        break;
-    }
-  };
-
-  const toggleTheme = () => {
-      switchTheme();
-  };
+  const { resolvedTheme, setTheme } = useTheme();
 
   return (
     <Button
-      onClick={toggleTheme}
+      type="button"
+      onClick={() => setTheme(resolvedTheme === 'dark' ? 'light' : 'dark')}
       size="icon"
+      aria-label="Toggle theme"
       className="group rounded-lg border-none bg-transparent shadow-none hover:bg-blue-600/5"
     >
-      <Moon className="absolute size-6 rotate-90 scale-0 transition-all group-hover:text-blue-500 dark:rotate-0 dark:scale-100 dark:text-white" />
-      <Sun className="size-6 rotate-0 scale-100 text-black transition-all group-hover:text-blue-500 dark:-rotate-90 dark:scale-0" />
+      <Moon aria-hidden="true" className="absolute size-6 rotate-90 scale-0 transition-all group-hover:text-blue-500 dark:rotate-0 dark:scale-100 dark:text-white" />
+      <Sun aria-hidden="true" className="size-6 rotate-0 scale-100 text-black transition-all group-hover:text-blue-500 dark:-rotate-90 dark:scale-0" />
       <span className="sr-only">Toggle theme</span>
     </Button>
   );

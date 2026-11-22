@@ -329,60 +329,59 @@ If you already followed **Installation**, you only need:
 
 - Navigate to "Register Roles" page
 - Only the contract owner can register new roles
-- Add participants: Raw Material Suppliers, Manufacturers, Distributors, and Retailers
-- Each role requires: Ethereum address, name, and location
+- Add participants: Suppliers, Producers, Distributors, and Sellers
+- Each role requires: Ethereum address, name, and location (duplicate addresses within the same role are prevented, while one wallet may hold multiple different roles for single-wallet testing)
 
 ### 2. Order Materials
 
 - Go to "Order Materials" page
-- Only the contract owner can create orders
-- Enter product details: ID, name, and description
+- Only a registered **Producer** can create product batches (`addProduct`)
+- Enter product details: name and batch/origin description
 - Ensure at least one participant of each role is registered
 
 ### 3. Manage Supply Chain Flow
 
-- Access "Supply Chain Flow" page
-- Each role can perform their specific action:
-  - **Raw Material Supplier**: Supply raw materials
-  - **Manufacturer**: Manufacture products
-  - **Distributor**: Distribute products
-  - **Retailer**: Retail and mark as sold
+- Access "Supply Materials" page (click any product row to auto-select it and highlight the recommended next step)
+- Each role performs its specific on-chain transition:
+  - **Supplier**: Supply raw materials (`Created → Processing`)
+  - **Producer**: Process product (`Processing → In Transit`)
+  - **Distributor**: Distribute product (`In Transit → For Sale (Unlisted)`)
+  - **Seller**: List for sale (`For Sale Stage`) and mark as sold (`Sold`)
 
 ### 4. Track Products
 
 - Visit "Track Materials" page
-- Enter a product ID to view its complete journey
-- View detailed information about each stage
-- Generate QR codes for product verification
+- Search/filter batches or enter a product ID to view its complete journey and on-chain stage timestamps
+- Download PNG QR codes for product verification
 
 ## Smart Contract Details
 
-The `SupplyChain.sol` smart contract implements a supply chain for the **pharmaceutical** domain: it tracks medicine **stages**, stores names, descriptions, and current stage, and defines **roles** (raw material supplier, manufacturer, distributor, retailer). The **owner** registers participants and creates orders; other functions advance the product and **read** stage and history.
+The `SupplyChain.sol` smart contract implements an end-to-end traceable supply chain: it tracks product **stages**, stores per-stage **timestamps** (`ProductTimelines`), and enforces **role-based permissions** (owner, supplier, producer, distributor, seller).
 
 
 ### Roles
 
-- **Owner**: Deploys the contract and can register other roles
-- **Raw Material Supplier (RMS)**: Supplies raw materials
-- **Manufacturer (MAN)**: Manufactures products
-- **Distributor (DIS)**: Distributes products
-- **Retailer (RET)**: Sells products to consumers
+- **Owner**: Deploys the contract and registers participants
+- **Supplier**: Supplies raw materials
+- **Producer**: Creates product orders and processes materials
+- **Distributor**: Distributes processed batches to retail
+- **Seller**: Claims retail listing and marks products sold to consumers
 
 ### Product Stages
 
-1. **Ordered** (Stage 0): Product order created
-2. **Raw Material Supplied** (Stage 1): Raw materials supplied
-3. **Manufacturing** (Stage 2): Product being manufactured
-4. **Distribution** (Stage 3): Product in distribution
-5. **Retail** (Stage 4): Product at retailer
-6. **Sold** (Stage 5): Product sold to consumer
+1. **Created** (Stage 0): Product batch created by a Producer
+2. **Processing** (Stage 1): Raw materials supplied by a Supplier
+3. **In Transit** (Stage 2): Batch processed and shipped by a Producer
+4. **For Sale** (Stage 3): Delivered by Distributor (`Unlisted`) → claimed by Seller (`For Sale Stage`)
+5. **Sold** (Stage 4): Product sold to consumer by the listing Seller
 
 ### Key Functions
 
-- `addRMS()`, `addManufacturer()`, `addDistributor()`, `addRetailer()`: Register participants
-- `addMedicine()`: Create new product orders
-- `RMSsupply()`, `Manufacturing()`, `Distribute()`, `Retail()`, `sold()`: Progress products through stages
-- `showStage()`: Get current stage of a product
+- `addSupplier()`, `addProducer()`, `addDistributor()`, `addSeller()`: Register participants (Owner only)
+- `addProduct()`: Create new product batches (Producer only)
+- `supplyProduct()`, `processProduct()`, `distributeProduct()`, `listForSale()`, `markProductSold()`: Progress products through stages and record `block.timestamp`
+- `showStage()`: Get human-readable stage label of a product
+- `getActorRoles()`: Query all assigned roles for a wallet address in one call
 
 ![Smart Contract Flow](https://raw.githubusercontent.com/faizack619/Supply-Chain-Gode-Blockchain/master/client/public/Supply%20Chain%20Design%20(1).png)
 

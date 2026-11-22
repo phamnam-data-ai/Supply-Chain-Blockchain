@@ -13,13 +13,14 @@
     "moduleResolution": "node"
   },
   "include": [
-    "hardhat/scripts/**/*",
+    "./scripts/**/*",
+    "./ignition/**/*",
     "./test/**/*",
     "./hardhat.config.ts",
     "./typechain-types"
   ],
   "exclude": [
-    "hardhat/node_modules",
-    "client"
+    "node_modules",
+    "dist"
   ]
 }

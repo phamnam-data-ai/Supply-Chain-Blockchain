@@ -1,8 +1,8 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useCallback } from 'react'
 import { useRouter } from 'next/navigation'
-import { loadWeb3, getActiveAccount, getContract } from '@/lib/web3'
+import { getActiveAccount, getContract } from '@/lib/web3'
 import { checkIsRegisteredProducer } from '@/lib/contractUtils'
 import { parseTransactionError } from '@/lib/errorUtils'
 import { showNotification } from '@/components/Notification'
@@ -20,7 +20,13 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
-import { type ProductRow, getStageBadgeClass, normalizeProduct } from '@/lib/supplyChain'
+import {
+  type ProductRow,
+  formatChainTimestamp,
+  getStageBadgeClass,
+  normalizeProduct,
+  normalizeTimeline,
+} from '@/lib/supplyChain'
 
 type ChainContract = Awaited<ReturnType<typeof getContract>>['contract']
 
@@ -30,6 +36,7 @@ export default function OrderMaterials() {
   const [loader, setLoader] = useState(true)
   const [supplyChain, setSupplyChain] = useState<ChainContract | null>(null)
   const [products, setProducts] = useState<{ [key: number]: ProductRow }>({})
+  const [createdTimes, setCreatedTimes] = useState<{ [key: number]: string | null }>({})
   const [productName, setProductName] = useState('')
   const [productDescription, setProductDescription] = useState('')
   const [productStages, setProductStages] = useState<{ [key: number]: string }>({})
@@ -42,7 +49,7 @@ export default function OrderMaterials() {
   })
   const [isSubmitting, setIsSubmitting] = useState(false)
 
-  async function loadBlockchainData() {
+  const loadBlockchainData = useCallback(async () => {
     try {
       setLoader(true)
       const { contract } = await getContract()
@@ -53,57 +60,68 @@ export default function OrderMaterials() {
       const productCount = Number(await contract.methods.productCtr().call())
       const productsById: { [key: number]: ProductRow } = {}
       const stagesByProductId: { [key: number]: string } = {}
+      const timesByProductId: { [key: number]: string | null } = {}
+
+      const hasTimelines = typeof contract.methods.ProductTimelines === 'function'
 
       for (let i = 0; i < productCount; i++) {
-        const raw = (await contract.methods.ProductStock(i + 1).call()) as Record<string, unknown>
-        productsById[i + 1] = normalizeProduct(raw)
-        stagesByProductId[i + 1] = await contract.methods.showStage(i + 1).call()
+        const id = i + 1
+        const raw = (await contract.methods.ProductStock(id).call()) as Record<string, unknown>
+        productsById[id] = normalizeProduct(raw)
+        stagesByProductId[id] = String(await contract.methods.showStage(id).call())
+        if (hasTimelines) {
+          try {
+            const tlRaw = (await contract.methods.ProductTimelines(id).call()) as Record<string, unknown>
+            timesByProductId[id] = formatChainTimestamp(normalizeTimeline(tlRaw).createdAt)
+          } catch {
+            timesByProductId[id] = null
+          }
+        }
       }
 
       setProducts(productsById)
       setProductStages(stagesByProductId)
+      setCreatedTimes(timesByProductId)
 
-      const supplierCount = Number(await contract.methods.supplierCtr().call())
-      const producerCount = Number(await contract.methods.producerCtr().call())
-      const distributorCount = Number(await contract.methods.distributorCtr().call())
-      const sellerCount = Number(await contract.methods.sellerCtr().call())
+      const [supplierCount, producerCount, distributorCount, sellerCount, producerStatus] = await Promise.all([
+        contract.methods.supplierCtr().call(),
+        contract.methods.producerCtr().call(),
+        contract.methods.distributorCtr().call(),
+        contract.methods.sellerCtr().call(),
+        checkIsRegisteredProducer(),
+      ])
 
       setRoleCounts({
-        supplier: supplierCount,
-        producer: producerCount,
-        distributor: distributorCount,
-        seller: sellerCount,
+        supplier: Number(supplierCount),
+        producer: Number(producerCount),
+        distributor: Number(distributorCount),
+        seller: Number(sellerCount),
       })
-
-      const producerStatus = await checkIsRegisteredProducer()
       setIsProducer(producerStatus)
-
-      setLoader(false)
     } catch (err: unknown) {
       console.error('Error loading blockchain data:', err)
       const parsedError = parseTransactionError(err)
       showNotification(parsedError.message, 'error')
+    } finally {
       setLoader(false)
     }
-  }
+  }, [])
 
   useEffect(() => {
-    void loadWeb3()
     queueMicrotask(() => {
       void loadBlockchainData()
     })
-  }, [])
-
-  const handleProductNameChange = (event: React.ChangeEvent<HTMLInputElement>) => {
-    setProductName(event.target.value)
-  }
-
-  const handleProductDescriptionChange = (event: React.ChangeEvent<HTMLTextAreaElement>) => {
-    setProductDescription(event.target.value)
-  }
+  }, [loadBlockchainData])
 
   const handleCreateProduct = async (event: React.FormEvent) => {
     event.preventDefault()
+    const trimmedName = productName.trim()
+    const trimmedDesc = productDescription.trim()
+    if (!trimmedName || !trimmedDesc) {
+      showNotification('Product name and description are required.', 'error')
+      return
+    }
+
     setIsSubmitting(true)
     try {
       if (!supplyChain) {
@@ -112,7 +130,7 @@ export default function OrderMaterials() {
       }
       const account = await getActiveAccount()
       setCurrentAccount(account)
-      const receipt = await supplyChain.methods.addProduct(productName, productDescription).send({ from: account })
+      const receipt = await supplyChain.methods.addProduct(trimmedName, trimmedDesc).send({ from: account })
       if (receipt) {
         void loadBlockchainData()
         setProductName('')
@@ -130,10 +148,10 @@ export default function OrderMaterials() {
 
   if (loader) {
     return (
-      <div className="flex justify-center items-center min-h-screen bg-background">
+      <div className="flex min-h-screen items-center justify-center bg-background">
         <div className="text-center">
-          <div className="animate-spin rounded-full h-16 w-16 border-b-4 border-primary mx-auto mb-4" />
-          <h1 className="text-2xl font-bold text-foreground">Loading...</h1>
+          <div className="mx-auto mb-4 h-16 w-16 animate-spin rounded-full border-b-4 border-primary" />
+          <p className="text-2xl font-bold text-foreground">Loading...</p>
         </div>
       </div>
     )
@@ -148,31 +166,32 @@ export default function OrderMaterials() {
   return (
     <DashboardPageShell heading="Order Materials" subheading="Create on-chain products">
       <div className="mx-auto max-w-6xl">
-        <div className="rounded-2xl border bg-card shadow-sm p-6 mb-6">
-          <div className="flex justify-between items-center mb-4">
+        <div className="mb-6 rounded-2xl border bg-card p-6 shadow-sm">
+          <div className="mb-4 flex items-center justify-between">
             <div className="flex items-center space-x-4">
-              <div className="w-14 h-14 bg-linear-to-br from-green-500 to-emerald-500 rounded-xl flex items-center justify-center shadow-lg">
-                <svg className="w-8 h-8 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <div className="flex h-14 w-14 items-center justify-center rounded-xl bg-linear-to-br from-green-500 to-emerald-500 shadow-lg">
+                <svg aria-hidden="true" className="h-8 w-8 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M20 7l-8-4-8 4m16 0l-8 4m8-4v10l-8 4m0-10L4 7m8 4v10M4 7v10l8 4" />
                 </svg>
               </div>
               <div>
                 <h1 className="text-3xl font-bold text-foreground">Order Materials</h1>
-                <p className="text-muted-foreground text-sm">Add products the supply chain will move through stages</p>
+                <p className="text-sm text-muted-foreground">Add products the supply chain will move through stages</p>
               </div>
             </div>
             <Button
+              type="button"
               variant="outline"
               className="border-destructive/50 text-destructive hover:bg-destructive/10"
               onClick={() => router.push('/')}
             >
-              <svg className="w-5 h-5 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <svg aria-hidden="true" className="mr-2 h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6" />
               </svg>
               Home
             </Button>
           </div>
-          <div className="text-xs text-muted-foreground font-mono bg-muted p-2 rounded-lg">
+          <div className="rounded-lg bg-muted p-2 font-mono text-xs text-muted-foreground">
             <span className="font-semibold">Account:</span> {currentAccount}
           </div>
         </div>
@@ -181,16 +200,16 @@ export default function OrderMaterials() {
           <div className="mb-6 rounded-xl border border-red-500/30 bg-red-500/10 p-5 shadow-sm dark:bg-red-500/15">
             <div className="flex items-start">
               <div className="shrink-0">
-                <svg className="h-6 w-6 text-destructive" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <svg aria-hidden="true" className="h-6 w-6 text-destructive" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
                 </svg>
               </div>
               <div className="ml-3 flex-1">
-                <h3 className="font-bold text-foreground mb-2">Access restricted</h3>
-                <p className="text-sm text-muted-foreground mb-2">
+                <h2 className="mb-2 font-bold text-foreground">Access restricted</h2>
+                <p className="mb-2 text-sm text-muted-foreground">
                   Only a registered <span className="font-semibold text-foreground">producer</span> can call{' '}
-                  <span className="font-mono">addProduct</span>. Connect the wallet that was registered as a producer, or ask the contract owner to register this address on{' '}
-                  <span className="font-semibold text-foreground">Register roles</span>.
+                  <span className="font-mono">addProduct</span>. Connect the wallet registered as a producer, or register this address on{' '}
+                  <span className="font-semibold text-foreground">Register Roles</span>.
                 </p>
                 <div className="mt-3 space-y-1 text-xs text-muted-foreground">
                   <p>
@@ -207,12 +226,12 @@ export default function OrderMaterials() {
           <div className="mb-6 rounded-xl border border-amber-500/30 bg-amber-500/10 p-5 shadow-sm dark:bg-amber-500/15">
             <div className="mb-4 flex items-start">
               <div className="shrink-0">
-                <svg className="h-6 w-6 text-amber-600 dark:text-amber-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <svg aria-hidden="true" className="h-6 w-6 text-amber-600 dark:text-amber-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
                 </svg>
               </div>
               <div className="ml-3 flex-1">
-                <h3 className="mb-2 font-bold text-foreground">Requirements not met</h3>
+                <h2 className="mb-2 font-bold text-foreground">Requirements not met</h2>
                 <p className="text-sm text-muted-foreground">
                   The contract requires at least one supplier, producer, distributor, and seller before{' '}
                   <span className="font-mono">addProduct</span>.
@@ -220,108 +239,27 @@ export default function OrderMaterials() {
               </div>
             </div>
             <div className="mt-4 grid grid-cols-2 gap-3 md:grid-cols-4">
-              <div
-                className={`rounded-lg border p-3 ${roleCounts.supplier > 0 ? 'border-emerald-500/30 bg-emerald-500/10 dark:bg-emerald-500/15' : 'border-destructive/30 bg-destructive/10 dark:bg-destructive/15'}`}
-              >
-                <div className="mb-2 flex items-center">
-                  <svg
-                    className={`mr-2 h-5 w-5 ${roleCounts.supplier > 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-destructive'}`}
-                    fill="none"
-                    stroke="currentColor"
-                    viewBox="0 0 24 24"
-                  >
-                    {roleCounts.supplier > 0 ? (
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
-                    ) : (
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10 14l2-2m0 0l2-2m-2 2l-2-2m2 2l2 2m7-2a9 9 0 11-18 0 9 9 0 0118 0z" />
-                    )}
-                  </svg>
-                  <div className="text-xs font-semibold text-foreground">Supplier</div>
-                </div>
+              {(
+                [
+                  ['Supplier', roleCounts.supplier],
+                  ['Producer', roleCounts.producer],
+                  ['Distributor', roleCounts.distributor],
+                  ['Seller', roleCounts.seller],
+                ] as const
+              ).map(([label, count]) => (
                 <div
-                  className={`text-lg font-bold ${roleCounts.supplier > 0 ? 'text-emerald-700 dark:text-emerald-300' : 'text-destructive'}`}
+                  key={label}
+                  className={`rounded-lg border p-3 ${count > 0 ? 'border-emerald-500/30 bg-emerald-500/10 dark:bg-emerald-500/15' : 'border-destructive/30 bg-destructive/10 dark:bg-destructive/15'}`}
                 >
-                  {roleCounts.supplier} registered
+                  <div className="mb-1 text-xs font-semibold text-foreground">{label}</div>
+                  <div className={`text-lg font-bold ${count > 0 ? 'text-emerald-700 dark:text-emerald-300' : 'text-destructive'}`}>
+                    {count} registered
+                  </div>
                 </div>
-              </div>
-              <div
-                className={`rounded-lg border p-3 ${roleCounts.producer > 0 ? 'border-emerald-500/30 bg-emerald-500/10 dark:bg-emerald-500/15' : 'border-destructive/30 bg-destructive/10 dark:bg-destructive/15'}`}
-              >
-                <div className="mb-2 flex items-center">
-                  <svg
-                    className={`mr-2 h-5 w-5 ${roleCounts.producer > 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-destructive'}`}
-                    fill="none"
-                    stroke="currentColor"
-                    viewBox="0 0 24 24"
-                  >
-                    {roleCounts.producer > 0 ? (
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
-                    ) : (
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10 14l2-2m0 0l2-2m-2 2l-2-2m2 2l2 2m7-2a9 9 0 11-18 0 9 9 0 0118 0z" />
-                    )}
-                  </svg>
-                  <div className="text-xs font-semibold text-foreground">Producer</div>
-                </div>
-                <div
-                  className={`text-lg font-bold ${roleCounts.producer > 0 ? 'text-emerald-700 dark:text-emerald-300' : 'text-destructive'}`}
-                >
-                  {roleCounts.producer} registered
-                </div>
-              </div>
-              <div
-                className={`rounded-lg border p-3 ${roleCounts.distributor > 0 ? 'border-emerald-500/30 bg-emerald-500/10 dark:bg-emerald-500/15' : 'border-destructive/30 bg-destructive/10 dark:bg-destructive/15'}`}
-              >
-                <div className="mb-2 flex items-center">
-                  <svg
-                    className={`mr-2 h-5 w-5 ${roleCounts.distributor > 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-destructive'}`}
-                    fill="none"
-                    stroke="currentColor"
-                    viewBox="0 0 24 24"
-                  >
-                    {roleCounts.distributor > 0 ? (
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
-                    ) : (
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10 14l2-2m0 0l2-2m-2 2l-2-2m2 2l2 2m7-2a9 9 0 11-18 0 9 9 0 0118 0z" />
-                    )}
-                  </svg>
-                  <div className="text-xs font-semibold text-foreground">Distributor</div>
-                </div>
-                <div
-                  className={`text-lg font-bold ${roleCounts.distributor > 0 ? 'text-emerald-700 dark:text-emerald-300' : 'text-destructive'}`}
-                >
-                  {roleCounts.distributor} registered
-                </div>
-              </div>
-              <div
-                className={`rounded-lg border p-3 ${roleCounts.seller > 0 ? 'border-emerald-500/30 bg-emerald-500/10 dark:bg-emerald-500/15' : 'border-destructive/30 bg-destructive/10 dark:bg-destructive/15'}`}
-              >
-                <div className="mb-2 flex items-center">
-                  <svg
-                    className={`mr-2 h-5 w-5 ${roleCounts.seller > 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-destructive'}`}
-                    fill="none"
-                    stroke="currentColor"
-                    viewBox="0 0 24 24"
-                  >
-                    {roleCounts.seller > 0 ? (
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
-                    ) : (
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10 14l2-2m0 0l2-2m-2 2l-2-2m2 2l2 2m7-2a9 9 0 11-18 0 9 9 0 0118 0z" />
-                    )}
-                  </svg>
-                  <div className="text-xs font-semibold text-foreground">Seller</div>
-                </div>
-                <div
-                  className={`text-lg font-bold ${roleCounts.seller > 0 ? 'text-emerald-700 dark:text-emerald-300' : 'text-destructive'}`}
-                >
-                  {roleCounts.seller} registered
-                </div>
-              </div>
+              ))}
             </div>
-            <Button variant="outline" className="mt-4" onClick={() => router.push('/register-roles')}>
-              <svg className="mr-2 h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 7l5 5m0 0l-5 5m5-5H6" />
-              </svg>
-              Go to register roles
+            <Button type="button" variant="outline" className="mt-4" onClick={() => router.push('/register-roles')}>
+              Go to Register Roles
             </Button>
           </div>
         )}
@@ -332,22 +270,34 @@ export default function OrderMaterials() {
           </CardHeader>
           <CardContent>
             <form onSubmit={handleCreateProduct} className="space-y-4">
-              <Input
-                type="text"
-                onChange={handleProductNameChange}
-                placeholder="Product name"
-                value={productName}
-                required
-                disabled={isSubmitting}
-              />
-              <Textarea
-                onChange={handleProductDescriptionChange}
-                placeholder="Product description"
-                value={productDescription}
-                required
-                disabled={isSubmitting}
-                rows={4}
-              />
+              <div>
+                <label htmlFor="product-name" className="mb-1.5 block text-sm font-semibold text-foreground">
+                  Product Name
+                </label>
+                <Input
+                  id="product-name"
+                  type="text"
+                  onChange={(e) => setProductName(e.target.value)}
+                  placeholder="e.g., Amoxicillin 500mg — Batch A"
+                  value={productName}
+                  required
+                  disabled={isSubmitting}
+                />
+              </div>
+              <div>
+                <label htmlFor="product-description" className="mb-1.5 block text-sm font-semibold text-foreground">
+                  Batch / Origin Description
+                </label>
+                <Textarea
+                  id="product-description"
+                  onChange={(e) => setProductDescription(e.target.value)}
+                  placeholder="Enter batch code, quantity, storage notes, or origin details"
+                  value={productDescription}
+                  required
+                  disabled={isSubmitting}
+                  rows={4}
+                />
+              </div>
               <Button type="submit" className="w-full" disabled={!isProducer || !rolesReady || isSubmitting}>
                 {isSubmitting ? 'Submitting…' : 'Add product'}
               </Button>
@@ -370,18 +320,22 @@ export default function OrderMaterials() {
                     <TableHead>ID</TableHead>
                     <TableHead>Name</TableHead>
                     <TableHead>Description</TableHead>
+                    <TableHead>Created On</TableHead>
                     <TableHead>Current stage</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
                   {Object.keys(products).map((key) => {
-                    const chainProductId = parseInt(key, 10)
+                    const chainProductId = Number.parseInt(key, 10)
                     const stage = productStages[chainProductId]
                     return (
                       <TableRow key={key}>
                         <TableCell className="font-medium">{products[chainProductId].id}</TableCell>
-                        <TableCell>{products[chainProductId].name}</TableCell>
-                        <TableCell>{products[chainProductId].description}</TableCell>
+                        <TableCell className="font-medium">{products[chainProductId].name}</TableCell>
+                        <TableCell className="max-w-xs truncate">{products[chainProductId].description}</TableCell>
+                        <TableCell className="text-xs text-muted-foreground">
+                          {createdTimes[chainProductId] ?? '—'}
+                        </TableCell>
                         <TableCell>
                           <Badge className={getStageBadgeClass(stage)}>{stage}</Badge>
                         </TableCell>

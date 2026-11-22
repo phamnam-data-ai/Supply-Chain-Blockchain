@@ -5,7 +5,7 @@ import { usePathname } from "next/navigation";
 import { Home, PackageCheck, ShieldCheck, Truck, UserCog } from "lucide-react";
 import { cn } from "@/lib/utils";
 
-const navItems = [
+export const navItems = [
   { href: "/", label: "Home", icon: Home },
   { href: "/register-roles", label: "Register Roles", icon: UserCog },
   { href: "/order-materials", label: "Order Materials", icon: PackageCheck },
@@ -25,7 +25,7 @@ export function DashboardSidebar() {
           </p>
           <p className="mt-1 text-sm font-semibold">Operations Console</p>
         </div>
-        <nav className="space-y-1">
+        <nav aria-label="Primary" className="space-y-1">
           {navItems.map((item) => {
             const Icon = item.icon;
             const isActive = pathname === item.href;
@@ -34,13 +34,14 @@ export function DashboardSidebar() {
               <Link
                 key={item.href}
                 href={item.href}
+                aria-current={isActive ? "page" : undefined}
                 className={cn(
-                  "flex items-center gap-3 rounded-lg px-3 py-2 text-sm transition-colors",
+                  "flex items-center gap-3 rounded-lg border-l-2 border-transparent px-3 py-2 text-sm transition-colors",
                   "hover:bg-accent hover:text-accent-foreground",
-                  isActive && "bg-accent text-accent-foreground",
+                  isActive && "border-primary bg-accent font-semibold text-accent-foreground",
                 )}
               >
-                <Icon className="h-4 w-4" />
+                <Icon aria-hidden="true" className="h-4 w-4" />
                 <span>{item.label}</span>
               </Link>
             );

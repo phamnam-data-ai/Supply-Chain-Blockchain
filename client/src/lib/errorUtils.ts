@@ -188,6 +188,41 @@ export const parseTransactionError = (err: unknown): ParsedError => {
   const rawMessage = extractErrorMessage(err)
   const lowerMessage = rawMessage.toLowerCase()
 
+  if (lowerMessage.includes('already registered')) {
+    return {
+      message: 'This wallet address is already registered for that role.',
+      type: 'validation',
+    }
+  }
+
+  if (lowerMessage.includes('already listed')) {
+    return {
+      message: 'This product has already been listed for sale by a seller.',
+      type: 'validation',
+    }
+  }
+
+  if (lowerMessage.includes('not listed yet')) {
+    return {
+      message: 'Complete Step 4 (List for sale) with a seller wallet before marking this product as sold.',
+      type: 'validation',
+    }
+  }
+
+  if (lowerMessage.includes('name and place required') || lowerMessage.includes('product name required')) {
+    return {
+      message: 'Please fill in all required text fields before submitting.',
+      type: 'validation',
+    }
+  }
+
+  if (lowerMessage.includes('already pending') || lowerMessage.includes('-32002')) {
+    return {
+      message: 'A MetaMask connection request is already waiting. Open the MetaMask extension icon to confirm.',
+      type: 'network',
+    }
+  }
+
   // Wrong actor / not registered for this role (current contract wording + legacy aliases)
   if (
     lowerMessage.includes('not supplier') ||

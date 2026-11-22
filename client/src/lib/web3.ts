@@ -1,85 +1,137 @@
-import Web3 from 'web3'
+import Web3, { type AbiFragment } from 'web3'
 import { SupplyChainArtifact } from './contracts'
 import deployments from '../deployments.json'
 
+export interface RequestArguments {
+  method: string
+  params?: readonly unknown[] | object
+}
+
+export interface EthereumProvider {
+  request: (args: RequestArguments) => Promise<unknown>
+  on?: (event: string, handler: (...args: unknown[]) => void) => void
+  removeListener?: (event: string, handler: (...args: unknown[]) => void) => void
+}
+
 declare global {
   interface Window {
-    ethereum?: any
+    ethereum?: EthereumProvider
     web3?: Web3
   }
 }
 
-export const loadWeb3 = async (): Promise<void> => {
+let pendingAccountsRequest: Promise<string[]> | null = null
+
+async function requestAccountsOnce(provider: EthereumProvider): Promise<string[]> {
+  if (!pendingAccountsRequest) {
+    pendingAccountsRequest = (provider.request({ method: 'eth_requestAccounts' }) as Promise<string[]>).finally(() => {
+      pendingAccountsRequest = null
+    })
+  }
+  return pendingAccountsRequest
+}
+
+export const loadWeb3 = async (promptConnect = false): Promise<void> => {
+  if (typeof window === 'undefined') return
+
   if (window.ethereum) {
     window.web3 = new Web3(window.ethereum)
-    await window.ethereum.request({ method: 'eth_requestAccounts' })
+    if (promptConnect) {
+      await requestAccountsOnce(window.ethereum)
+    }
   } else if (window.web3) {
     window.web3 = new Web3(window.web3.currentProvider)
-  } else {
-    window.alert('Non-Ethereum browser detected. You should consider trying MetaMask!')
+  }
+}
+
+/** Non-interactive check for an already connected wallet address. */
+export const getSilentAccount = async (): Promise<string | null> => {
+  if (typeof window === 'undefined' || !window.ethereum) return null
+  try {
+    const existing = (await window.ethereum.request({ method: 'eth_accounts' })) as string[]
+    return existing && existing.length > 0 ? existing[0] : null
+  } catch {
+    return null
   }
 }
 
 export const getActiveAccount = async (): Promise<string> => {
-  if (!window.ethereum) {
-    throw new Error('MetaMask is not installed')
+  if (typeof window === 'undefined' || !window.ethereum) {
+    throw new Error('MetaMask is not installed. Please install MetaMask to connect a wallet.')
   }
 
   // First try without prompting the user.
   const existing = (await window.ethereum.request({ method: 'eth_accounts' })) as string[]
   if (existing && existing.length > 0) return existing[0]
 
-  // If not connected yet, request access (prompts MetaMask).
-  const requested = (await window.ethereum.request({ method: 'eth_requestAccounts' })) as string[]
+  // If not connected yet, request access (deduplicated so MetaMask never throws -32002).
+  const requested = await requestAccountsOnce(window.ethereum)
   if (requested && requested.length > 0) return requested[0]
 
   throw new Error('No active account found. Please connect MetaMask.')
 }
 
-export const getContract = async () => {
-  if (!window.web3) {
-    await loadWeb3()
-  }
-
-  const web3 = window.web3!
-  // Use EIP-155 chainId (NOT "network id") to match deployments.json keys.
-  // Ganache commonly reports network id 5777 while chainId is 1337 (or vice versa).
-  const chainId = await web3.eth.getChainId()
-  const chainIdStr = chainId.toString()
-  const networkData = deployments.networks[chainIdStr as keyof typeof deployments.networks]
-
-  if (networkData && networkData.SupplyChain && networkData.SupplyChain.address) {
-    const contract = new web3.eth.Contract(SupplyChainArtifact.abi as any, networkData.SupplyChain.address)
-    return { contract, web3 }
-  } else {
-    // Get available networks from deployments
-    const availableNetworks = Object.keys(deployments.networks).join(', ')
-    throw new Error(
-      `Contract not found on chainId ${chainIdStr}.\n\n` +
-      `Available networks: ${availableNetworks}\n` +
-      `Please switch MetaMask to one of these networks or deploy the contract to chainId ${chainIdStr}.\n\n` +
-      `To deploy: npx hardhat run scripts/deploy.ts --network <network>`
-    )
+export const getCurrentChainId = async (): Promise<string | null> => {
+  if (typeof window === 'undefined' || !window.ethereum) return null
+  try {
+    const hexChainId = (await window.ethereum.request({ method: 'eth_chainId' })) as string
+    return Number.parseInt(hexChainId, 16).toString()
+  } catch {
+    return null
   }
 }
 
+export const getContract = async () => {
+  if (typeof window === 'undefined' || (!window.ethereum && !window.web3)) {
+    throw new Error('MetaMask is not installed. Please install MetaMask to interact with the blockchain.')
+  }
+
+  if (!window.web3) {
+    await loadWeb3(false)
+  }
+
+  const web3 = window.web3
+  if (!web3) {
+    throw new Error('Web3 provider could not be initialized.')
+  }
+
+  // Use EIP-155 chainId (NOT "network id") to match deployments.json keys.
+  const chainId = await web3.eth.getChainId()
+  const chainIdStr = chainId.toString()
+  const networks = deployments.networks as Record<string, { SupplyChain?: { address?: string } }>
+  const networkData = networks[chainIdStr]
+
+  if (networkData?.SupplyChain?.address) {
+    const abi = SupplyChainArtifact.abi as unknown as AbiFragment[]
+    const contract = new web3.eth.Contract(abi, networkData.SupplyChain.address)
+    return { contract, web3, chainId: chainIdStr, address: networkData.SupplyChain.address }
+  }
+
+  const availableNetworks = Object.keys(deployments.networks).join(', ')
+  throw new Error(
+    `Contract not found on chainId ${chainIdStr}.\n\n` +
+      `Available networks: ${availableNetworks || 'none'}\n` +
+      `Please switch MetaMask to one of these networks or deploy the contract to chainId ${chainIdStr}.\n\n` +
+      `To deploy: cd backend && npx hardhat run scripts/deploy.ts --network ganache`,
+  )
+}
+
 export const switchToNetwork = async (chainId: string | number) => {
-  if (!window.ethereum) {
+  if (typeof window === 'undefined' || !window.ethereum) {
     throw new Error('MetaMask is not installed')
   }
 
   const chainIdNum = Number(chainId)
   const chainIdHex = `0x${chainIdNum.toString(16)}`
-  
+
   try {
     await window.ethereum.request({
       method: 'wallet_switchEthereumChain',
       params: [{ chainId: chainIdHex }],
     })
-  } catch (switchError: any) {
-    // This error code indicates that the chain has not been added to MetaMask
-    if (switchError.code === 4902) {
-      // Try to add the network
+  } catch (switchError: unknown) {
+    const code = (switchError as { code?: number } | null)?.code
+    if (code === 4902) {
       try {
         await window.ethereum.request({
           method: 'wallet_addEthereumChain',
@@ -92,13 +144,14 @@ export const switchToNetwork = async (chainId: string | number) => {
                 symbol: 'ETH',
                 decimals: 18,
               },
-              rpcUrls: chainIdNum === 1337 || chainIdNum === 5777
-                ? ['http://127.0.0.1:7545'] 
-                : ['http://127.0.0.1:8545'],
+              rpcUrls:
+                chainIdNum === 1337 || chainIdNum === 5777
+                  ? ['http://127.0.0.1:7545']
+                  : ['http://127.0.0.1:8545'],
             },
           ],
         })
-      } catch (addError) {
+      } catch {
         throw new Error('Failed to add network to MetaMask')
       }
     } else {
@@ -106,4 +159,3 @@ export const switchToNetwork = async (chainId: string | number) => {
     }
   }
 }
-

@@ -6,12 +6,13 @@ A blockchain-based supply chain management system built with Hardhat, Next.js, T
 
 ```
 Supply-Chain-Blockchain/
-├── contracts/          # Solidity smart contracts
-├── scripts/            # Hardhat deployment scripts
-├── ignition/           # Hardhat Ignition modules
-├── test/               # Test files
-├── client/             # Next.js frontend application
-└── hardhat.config.ts   # Hardhat configuration
+├── backend/
+│   ├── contracts/          # Solidity smart contracts
+│   ├── scripts/            # Hardhat deployment scripts
+│   ├── ignition/           # Hardhat Ignition modules
+│   ├── test/               # Test files
+│   └── hardhat.config.ts   # Hardhat configuration
+└── client/                 # Next.js frontend application
 ```
 
 ## Prerequisites

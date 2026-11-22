@@ -46,6 +46,16 @@ contract SupplyChain {
         STAGE stage;
     }
 
+    struct ProductTimeline {
+        uint256 createdByProducerId;
+        uint256 createdAt;
+        uint256 suppliedAt;
+        uint256 processedAt;
+        uint256 distributedAt;
+        uint256 listedAt;
+        uint256 soldAt;
+    }
+
     struct Actor {
         address addr;
         uint256 id;
@@ -55,14 +65,15 @@ contract SupplyChain {
     }
 
     mapping(uint256 => Product) public ProductStock;
+    mapping(uint256 => ProductTimeline) public ProductTimelines;
     mapping(uint256 => Actor) public SUPPLIERS;
     mapping(uint256 => Actor) public PRODUCERS;
     mapping(uint256 => Actor) public DISTRIBUTORS;
     mapping(uint256 => Actor) public SELLERS;
 
     event ActorAdded(uint256 indexed actorId, ROLE indexed role, address indexed actor, string name, string place);
-    event ProductAdded(uint256 indexed productId, string name);
-    event ProductStageUpdated(uint256 indexed productId, STAGE indexed stage);
+    event ProductAdded(uint256 indexed productId, string name, uint256 indexed producerId, uint256 timestamp);
+    event ProductStageUpdated(uint256 indexed productId, STAGE indexed stage, address indexed actor, uint256 timestamp);
 
     function addActor(
         address _address,
@@ -72,20 +83,25 @@ contract SupplyChain {
     ) public onlyOwner {
         require(_address != address(0), "Invalid address");
         require(_role != ROLE.NONE, "Invalid role");
+        require(bytes(_name).length > 0 && bytes(_place).length > 0, "Name and place required");
 
         if (_role == ROLE.SUPPLIER) {
+            require(findSupplier(_address) == 0, "Already registered as supplier");
             supplierCtr++;
             SUPPLIERS[supplierCtr] = Actor(_address, supplierCtr, _name, _place, _role);
             emit ActorAdded(supplierCtr, _role, _address, _name, _place);
         } else if (_role == ROLE.PRODUCER) {
+            require(findProducer(_address) == 0, "Already registered as producer");
             producerCtr++;
             PRODUCERS[producerCtr] = Actor(_address, producerCtr, _name, _place, _role);
             emit ActorAdded(producerCtr, _role, _address, _name, _place);
         } else if (_role == ROLE.DISTRIBUTOR) {
+            require(findDistributor(_address) == 0, "Already registered as distributor");
             distributorCtr++;
             DISTRIBUTORS[distributorCtr] = Actor(_address, distributorCtr, _name, _place, _role);
             emit ActorAdded(distributorCtr, _role, _address, _name, _place);
         } else if (_role == ROLE.SELLER) {
+            require(findSeller(_address) == 0, "Already registered as seller");
             sellerCtr++;
             SELLERS[sellerCtr] = Actor(_address, sellerCtr, _name, _place, _role);
             emit ActorAdded(sellerCtr, _role, _address, _name, _place);
@@ -112,6 +128,8 @@ contract SupplyChain {
         require(supplierCtr > 0 && producerCtr > 0 && distributorCtr > 0 && sellerCtr > 0, "All roles required");
         uint256 _producerId = findProducer(msg.sender);
         require(_producerId > 0, "Not producer");
+        require(bytes(_name).length > 0, "Product name required");
+
         productCtr++;
         ProductStock[productCtr] = Product(
             productCtr,
@@ -123,7 +141,16 @@ contract SupplyChain {
             0,
             STAGE.Created
         );
-        emit ProductAdded(productCtr, _name);
+        ProductTimelines[productCtr] = ProductTimeline({
+            createdByProducerId: _producerId,
+            createdAt: block.timestamp,
+            suppliedAt: 0,
+            processedAt: 0,
+            distributedAt: 0,
+            listedAt: 0,
+            soldAt: 0
+        });
+        emit ProductAdded(productCtr, _name, _producerId, block.timestamp);
     }
 
     function supplyProduct(uint256 _productId) public {
@@ -133,7 +160,8 @@ contract SupplyChain {
         require(ProductStock[_productId].stage == STAGE.Created, "Wrong stage");
         ProductStock[_productId].supplierId = _id;
         ProductStock[_productId].stage = STAGE.Processing;
-        emit ProductStageUpdated(_productId, STAGE.Processing);
+        ProductTimelines[_productId].suppliedAt = block.timestamp;
+        emit ProductStageUpdated(_productId, STAGE.Processing, msg.sender, block.timestamp);
     }
 
     function processProduct(uint256 _productId) public {
@@ -143,7 +171,8 @@ contract SupplyChain {
         require(ProductStock[_productId].stage == STAGE.Processing, "Wrong stage");
         ProductStock[_productId].producerId = _id;
         ProductStock[_productId].stage = STAGE.InTransit;
-        emit ProductStageUpdated(_productId, STAGE.InTransit);
+        ProductTimelines[_productId].processedAt = block.timestamp;
+        emit ProductStageUpdated(_productId, STAGE.InTransit, msg.sender, block.timestamp);
     }
 
     function distributeProduct(uint256 _productId) public {
@@ -153,7 +182,8 @@ contract SupplyChain {
         require(ProductStock[_productId].stage == STAGE.InTransit, "Wrong stage");
         ProductStock[_productId].distributorId = _id;
         ProductStock[_productId].stage = STAGE.ForSale;
-        emit ProductStageUpdated(_productId, STAGE.ForSale);
+        ProductTimelines[_productId].distributedAt = block.timestamp;
+        emit ProductStageUpdated(_productId, STAGE.ForSale, msg.sender, block.timestamp);
     }
 
     function listForSale(uint256 _productId) public {
@@ -161,28 +191,52 @@ contract SupplyChain {
         uint256 _id = findSeller(msg.sender);
         require(_id > 0, "Not seller");
         require(ProductStock[_productId].stage == STAGE.ForSale, "Wrong stage");
+        require(ProductStock[_productId].sellerId == 0, "Already listed");
         ProductStock[_productId].sellerId = _id;
-        emit ProductStageUpdated(_productId, STAGE.ForSale);
+        ProductTimelines[_productId].listedAt = block.timestamp;
+        emit ProductStageUpdated(_productId, STAGE.ForSale, msg.sender, block.timestamp);
     }
 
     function markProductSold(uint256 _productId) public {
         require(_productId > 0 && _productId <= productCtr, "Invalid product id");
         uint256 _id = findSeller(msg.sender);
         require(_id > 0, "Not seller");
-        require(_id == ProductStock[_productId].sellerId, "Wrong seller");
         require(ProductStock[_productId].stage == STAGE.ForSale, "Wrong stage");
+        require(ProductStock[_productId].sellerId != 0, "Not listed yet");
+        require(_id == ProductStock[_productId].sellerId, "Wrong seller");
         ProductStock[_productId].stage = STAGE.Sold;
-        emit ProductStageUpdated(_productId, STAGE.Sold);
+        ProductTimelines[_productId].soldAt = block.timestamp;
+        emit ProductStageUpdated(_productId, STAGE.Sold, msg.sender, block.timestamp);
     }
 
     function showStage(uint256 _productId) public view returns (string memory) {
         require(productCtr > 0, "No products");
+        require(_productId > 0 && _productId <= productCtr, "Invalid product id");
         STAGE stage = ProductStock[_productId].stage;
         if (stage == STAGE.Created) return "Product Created";
         if (stage == STAGE.Processing) return "Processing Stage";
         if (stage == STAGE.InTransit) return "In Transit Stage";
-        if (stage == STAGE.ForSale) return "For Sale Stage";
+        if (stage == STAGE.ForSale) {
+            if (ProductStock[_productId].sellerId == 0) {
+                return "For Sale (Unlisted)";
+            }
+            return "For Sale Stage";
+        }
         return "Product Sold";
+    }
+
+    function getActorRoles(address _address)
+        public
+        view
+        returns (bool isOwnerRole, bool isSupplier, bool isProducer, bool isDistributor, bool isSeller)
+    {
+        return (
+            _address == owner,
+            findSupplier(_address) > 0,
+            findProducer(_address) > 0,
+            findDistributor(_address) > 0,
+            findSeller(_address) > 0
+        );
     }
 
     function findSupplier(address _address) private view returns (uint256) {
@@ -212,5 +266,4 @@ contract SupplyChain {
         }
         return 0;
     }
-
 }

@@ -29,6 +29,7 @@ export interface SupplyChainInterface extends Interface {
       | "DISTRIBUTORS"
       | "PRODUCERS"
       | "ProductStock"
+      | "ProductTimelines"
       | "SELLERS"
       | "SUPPLIERS"
       | "addActor"
@@ -39,6 +40,7 @@ export interface SupplyChainInterface extends Interface {
       | "addSupplier"
       | "distributeProduct"
       | "distributorCtr"
+      | "getActorRoles"
       | "listForSale"
       | "markProductSold"
       | "owner"
@@ -68,6 +70,10 @@ export interface SupplyChainInterface extends Interface {
   ): string;
   encodeFunctionData(
     functionFragment: "ProductStock",
+    values: [BigNumberish]
+  ): string;
+  encodeFunctionData(
+    functionFragment: "ProductTimelines",
     values: [BigNumberish]
   ): string;
   encodeFunctionData(
@@ -109,6 +115,10 @@ export interface SupplyChainInterface extends Interface {
   encodeFunctionData(
     functionFragment: "distributorCtr",
     values?: undefined
+  ): string;
+  encodeFunctionData(
+    functionFragment: "getActorRoles",
+    values: [AddressLike]
   ): string;
   encodeFunctionData(
     functionFragment: "listForSale",
@@ -154,6 +164,10 @@ export interface SupplyChainInterface extends Interface {
     functionFragment: "ProductStock",
     data: BytesLike
   ): Result;
+  decodeFunctionResult(
+    functionFragment: "ProductTimelines",
+    data: BytesLike
+  ): Result;
   decodeFunctionResult(functionFragment: "SELLERS", data: BytesLike): Result;
   decodeFunctionResult(functionFragment: "SUPPLIERS", data: BytesLike): Result;
   decodeFunctionResult(functionFragment: "addActor", data: BytesLike): Result;
@@ -177,6 +191,10 @@ export interface SupplyChainInterface extends Interface {
   ): Result;
   decodeFunctionResult(
     functionFragment: "distributorCtr",
+    data: BytesLike
+  ): Result;
+  decodeFunctionResult(
+    functionFragment: "getActorRoles",
     data: BytesLike
   ): Result;
   decodeFunctionResult(
@@ -238,11 +256,23 @@ export namespace ActorAddedEvent {
 }
 
 export namespace ProductAddedEvent {
-  export type InputTuple = [productId: BigNumberish, name: string];
-  export type OutputTuple = [productId: bigint, name: string];
+  export type InputTuple = [
+    productId: BigNumberish,
+    name: string,
+    producerId: BigNumberish,
+    timestamp: BigNumberish
+  ];
+  export type OutputTuple = [
+    productId: bigint,
+    name: string,
+    producerId: bigint,
+    timestamp: bigint
+  ];
   export interface OutputObject {
     productId: bigint;
     name: string;
+    producerId: bigint;
+    timestamp: bigint;
   }
   export type Event = TypedContractEvent<InputTuple, OutputTuple, OutputObject>;
   export type Filter = TypedDeferredTopicFilter<Event>;
@@ -251,11 +281,23 @@ export namespace ProductAddedEvent {
 }
 
 export namespace ProductStageUpdatedEvent {
-  export type InputTuple = [productId: BigNumberish, stage: BigNumberish];
-  export type OutputTuple = [productId: bigint, stage: bigint];
+  export type InputTuple = [
+    productId: BigNumberish,
+    stage: BigNumberish,
+    actor: AddressLike,
+    timestamp: BigNumberish
+  ];
+  export type OutputTuple = [
+    productId: bigint,
+    stage: bigint,
+    actor: string,
+    timestamp: bigint
+  ];
   export interface OutputObject {
     productId: bigint;
     stage: bigint;
+    actor: string;
+    timestamp: bigint;
   }
   export type Event = TypedContractEvent<InputTuple, OutputTuple, OutputObject>;
   export type Filter = TypedDeferredTopicFilter<Event>;
@@ -351,6 +393,22 @@ export interface SupplyChain extends BaseContract {
     "view"
   >;
 
+  ProductTimelines: TypedContractMethod<
+    [arg0: BigNumberish],
+    [
+      [bigint, bigint, bigint, bigint, bigint, bigint, bigint] & {
+        createdByProducerId: bigint;
+        createdAt: bigint;
+        suppliedAt: bigint;
+        processedAt: bigint;
+        distributedAt: bigint;
+        listedAt: bigint;
+        soldAt: bigint;
+      }
+    ],
+    "view"
+  >;
+
   SELLERS: TypedContractMethod<
     [arg0: BigNumberish],
     [
@@ -422,6 +480,20 @@ export interface SupplyChain extends BaseContract {
   >;
 
   distributorCtr: TypedContractMethod<[], [bigint], "view">;
+
+  getActorRoles: TypedContractMethod<
+    [_address: AddressLike],
+    [
+      [boolean, boolean, boolean, boolean, boolean] & {
+        isOwnerRole: boolean;
+        isSupplier: boolean;
+        isProducer: boolean;
+        isDistributor: boolean;
+        isSeller: boolean;
+      }
+    ],
+    "view"
+  >;
 
   listForSale: TypedContractMethod<
     [_productId: BigNumberish],
@@ -512,6 +584,23 @@ export interface SupplyChain extends BaseContract {
     "view"
   >;
   getFunction(
+    nameOrSignature: "ProductTimelines"
+  ): TypedContractMethod<
+    [arg0: BigNumberish],
+    [
+      [bigint, bigint, bigint, bigint, bigint, bigint, bigint] & {
+        createdByProducerId: bigint;
+        createdAt: bigint;
+        suppliedAt: bigint;
+        processedAt: bigint;
+        distributedAt: bigint;
+        listedAt: bigint;
+        soldAt: bigint;
+      }
+    ],
+    "view"
+  >;
+  getFunction(
     nameOrSignature: "SELLERS"
   ): TypedContractMethod<
     [arg0: BigNumberish],
@@ -590,6 +679,21 @@ export interface SupplyChain extends BaseContract {
     nameOrSignature: "distributorCtr"
   ): TypedContractMethod<[], [bigint], "view">;
   getFunction(
+    nameOrSignature: "getActorRoles"
+  ): TypedContractMethod<
+    [_address: AddressLike],
+    [
+      [boolean, boolean, boolean, boolean, boolean] & {
+        isOwnerRole: boolean;
+        isSupplier: boolean;
+        isProducer: boolean;
+        isDistributor: boolean;
+        isSeller: boolean;
+      }
+    ],
+    "view"
+  >;
+  getFunction(
     nameOrSignature: "listForSale"
   ): TypedContractMethod<[_productId: BigNumberish], [void], "nonpayable">;
   getFunction(
@@ -654,7 +758,7 @@ export interface SupplyChain extends BaseContract {
       ActorAddedEvent.OutputObject
     >;
 
-    "ProductAdded(uint256,string)": TypedContractEvent<
+    "ProductAdded(uint256,string,uint256,uint256)": TypedContractEvent<
       ProductAddedEvent.InputTuple,
       ProductAddedEvent.OutputTuple,
       ProductAddedEvent.OutputObject
@@ -665,7 +769,7 @@ export interface SupplyChain extends BaseContract {
       ProductAddedEvent.OutputObject
     >;
 
-    "ProductStageUpdated(uint256,uint8)": TypedContractEvent<
+    "ProductStageUpdated(uint256,uint8,address,uint256)": TypedContractEvent<
       ProductStageUpdatedEvent.InputTuple,
       ProductStageUpdatedEvent.OutputTuple,
       ProductStageUpdatedEvent.OutputObject
