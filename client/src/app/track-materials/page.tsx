@@ -2,8 +2,8 @@
 
 import { useState, useEffect, useCallback, useMemo, useRef, type ReactElement } from 'react'
 import { useRouter } from 'next/navigation'
-import { Download } from 'lucide-react'
-import { getActiveAccount, getContract } from '@/lib/web3'
+import { AlertTriangle, Check, Copy, Download, ShieldCheck } from 'lucide-react'
+import { getReadOnlyContract, getSilentAccount } from '@/lib/web3'
 import { QRCodeCanvas } from 'qrcode.react'
 import { parseTransactionError } from '@/lib/errorUtils'
 import { showNotification } from '@/components/Notification'
@@ -21,14 +21,22 @@ import {
   TableRow,
 } from '@/components/ui/table'
 import {
+  type ProductEventProofs,
+  type ProductMetaRow,
   type ProductRow,
   type ProductTimelineRow,
+  type StageTxProof,
+  emptyProductMeta,
   emptyProductTimeline,
+  fetchProductEventProofs,
+  formatChainDate,
   formatChainTimestamp,
   getStageBadgeClass,
   normalizeProduct,
+  normalizeProductMeta,
   normalizeTimeline,
   parseChainProductId,
+  shortenHash,
 } from '@/lib/supplyChain'
 
 interface Role {
@@ -38,7 +46,7 @@ interface Role {
   place: string
 }
 
-type ChainContract = Awaited<ReturnType<typeof getContract>>['contract']
+type ChainContract = Awaited<ReturnType<typeof getReadOnlyContract>>['contract']
 
 type TraceStageRow = {
   label: string
@@ -46,6 +54,7 @@ type TraceStageRow = {
   completed?: boolean
   statusNote?: string
   timestamp?: string | null
+  txProof?: StageTxProof
   showArrow?: boolean
   icon?: ReactElement
 }
@@ -53,7 +62,9 @@ type TraceStageRow = {
 type TrackMaterialsPanelProps = {
   chainProductId: number
   products: Record<number, ProductRow>
+  metadataById: Record<number, ProductMetaRow>
   productStages: Record<number, string>
+  recallProof?: StageTxProof
   showQr: boolean
   stages: TraceStageRow[]
   onTrackAnother: () => void
@@ -63,20 +74,35 @@ type TrackMaterialsPanelProps = {
 function TrackMaterialsPanel({
   chainProductId,
   products,
+  metadataById,
   productStages,
+  recallProof,
   showQr,
   stages,
   onTrackAnother,
   onHome,
 }: TrackMaterialsPanelProps) {
   const qrWrapperRef = useRef<HTMLDivElement | null>(null)
+  const [copiedKey, setCopiedKey] = useState<string | null>(null)
   const product = products[chainProductId]
+  const meta = metadataById[chainProductId] ?? emptyProductMeta
+  const stageLabel = productStages[chainProductId] ?? ''
+  const expiryFormatted = formatChainDate(meta.expiryDate)
 
-  const qrPayload = {
-    id: product?.id,
-    name: product?.name,
-    description: product?.description,
-    currentStage: productStages[chainProductId],
+  const verificationUrl =
+    typeof window !== 'undefined'
+      ? `${window.location.origin}/track-materials?id=${product?.id ?? chainProductId}`
+      : `/track-materials?id=${product?.id ?? chainProductId}`
+
+  const copyText = async (text: string, key: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(text)
+      setCopiedKey(key)
+      showNotification(`${label} copied to clipboard.`, 'info', 2500)
+      setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 2000)
+    } catch {
+      showNotification(`Could not copy ${label.toLowerCase()}.`, 'error')
+    }
   }
 
   const handleDownloadQr = () => {
@@ -94,43 +120,110 @@ function TrackMaterialsPanel({
 
   return (
     <div className="mx-auto max-w-6xl">
-      <div className="mb-8 rounded-2xl border border-purple-500/25 bg-linear-to-br from-purple-500/10 via-transparent to-pink-500/10 p-8 dark:border-purple-400/20 dark:from-purple-500/15 dark:to-pink-500/10">
-        <div className="mb-6 flex items-center justify-between">
-          <div className="flex items-center space-x-4">
-            <div className="flex h-16 w-16 items-center justify-center rounded-xl border border-border bg-muted/60 backdrop-blur-sm">
-              <svg aria-hidden="true" className="h-10 w-10 text-primary" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z" />
-              </svg>
+      {/* On-Chain Verification Certificate / Recall Banner */}
+      {meta.isRecalled ? (
+        <div
+          role="alert"
+          className="mb-6 rounded-2xl border-2 border-red-500/60 bg-red-500/10 p-6 shadow-sm dark:bg-red-950/50"
+        >
+          <div className="flex items-start gap-4">
+            <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-red-600 text-white shadow-md">
+              <AlertTriangle aria-hidden="true" className="h-6 w-6" />
             </div>
-            <div>
-              <h1 className="mb-2 text-3xl font-bold text-foreground">Product details</h1>
-              <p className="text-sm text-muted-foreground">Track ID: #{product?.id}</p>
+            <div className="flex-1">
+              <h2 className="text-xl font-bold text-red-700 dark:text-red-300">
+                ON-CHAIN RECALL ALERT — DO NOT DISTRIBUTE OR CONSUME
+              </h2>
+              <p className="mt-1 text-sm font-medium text-foreground">
+                Reason: {meta.recallReason || 'Quality safety recall issued on blockchain'}
+              </p>
+              <div className="mt-2 flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
+                {meta.recalledAt > 0 && <span>Recalled at: {formatChainTimestamp(meta.recalledAt)}</span>}
+                {recallProof && (
+                  <span className="font-mono">
+                    Block #{recallProof.blockNumber} · Tx: {shortenHash(recallProof.txHash)}
+                  </span>
+                )}
+              </div>
             </div>
           </div>
         </div>
+      ) : stageLabel === 'Expired' ? (
+        <div
+          role="status"
+          className="mb-6 rounded-2xl border border-rose-500/50 bg-rose-500/10 p-5 shadow-sm"
+        >
+          <p className="font-bold text-rose-700 dark:text-rose-300">
+            ⏰ Expired Batch — Past On-Chain Expiry Date ({expiryFormatted})
+          </p>
+          <p className="mt-1 text-xs text-muted-foreground">
+            Smart contract rules block further distribution or sale of expired batches.
+          </p>
+        </div>
+      ) : (
+        <div className="mb-6 rounded-2xl border border-emerald-500/35 bg-emerald-500/10 p-5 shadow-sm dark:bg-emerald-950/30">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-600 text-white">
+                <ShieldCheck aria-hidden="true" className="h-5 w-5" />
+              </div>
+              <div>
+                <p className="font-bold text-emerald-800 dark:text-emerald-200">
+                  Verified Authentic on Ethereum Blockchain
+                </p>
+                <p className="text-xs text-muted-foreground">
+                  Immutable state & cryptographic batch certificate verified directly from Smart Contract
+                </p>
+              </div>
+            </div>
+            {meta.dataHash && (
+              <button
+                type="button"
+                onClick={() => copyText(meta.dataHash, 'cert', 'Certificate hash')}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-background/80 px-3 py-1.5 font-mono text-xs text-foreground transition-colors hover:bg-background"
+              >
+                <span>Cert: {shortenHash(meta.dataHash)}</span>
+                {copiedKey === 'cert' ? (
+                  <Check aria-hidden="true" className="h-3.5 w-3.5 text-emerald-500" />
+                ) : (
+                  <Copy aria-hidden="true" className="h-3.5 w-3.5 text-muted-foreground" />
+                )}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Product Summary Card */}
+      <div className="mb-8 rounded-2xl border border-purple-500/25 bg-linear-to-br from-purple-500/10 via-transparent to-pink-500/10 p-8 dark:border-purple-400/20 dark:from-purple-500/15 dark:to-pink-500/10">
+        <div className="mb-6 flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <h1 className="mb-1 text-3xl font-bold text-foreground">{product?.name}</h1>
+            <p className="font-mono text-sm text-muted-foreground">
+              Product ID: #{product?.id} · Batch: {meta.batchCode || `BATCH-${chainProductId}`}
+            </p>
+          </div>
+          <Badge className={getStageBadgeClass(stageLabel)}>{stageLabel}</Badge>
+        </div>
 
         <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-          <div className="rounded-lg border border-border bg-card/80 p-4 dark:bg-card/60">
-            <div className="mb-1 text-sm text-muted-foreground">Name</div>
-            <div className="text-lg font-semibold text-foreground">{product?.name}</div>
+          <div className="rounded-lg border border-border bg-card/80 p-4 md:col-span-2 dark:bg-card/60">
+            <div className="mb-1 text-xs text-muted-foreground">Origin & Specification</div>
+            <div className="text-base font-medium text-foreground">{product?.description}</div>
           </div>
           <div className="rounded-lg border border-border bg-card/80 p-4 dark:bg-card/60">
-            <div className="mb-1 text-sm text-muted-foreground">Description</div>
-            <div className="text-lg font-semibold text-foreground">{product?.description}</div>
-          </div>
-          <div className="rounded-lg border border-border bg-card/80 p-4 dark:bg-card/60">
-            <div className="mb-1 text-sm text-muted-foreground">Current stage</div>
-            <div className="text-lg font-semibold text-foreground">{productStages[chainProductId]}</div>
+            <div className="mb-1 text-xs text-muted-foreground">Expiry Date</div>
+            <div className="text-base font-semibold text-foreground">
+              {expiryFormatted ?? 'Non-perishable / None'}
+            </div>
           </div>
         </div>
       </div>
 
+      {/* Journey Timeline */}
       <div className="mb-6 rounded-2xl border border-border bg-card p-8 shadow-sm">
         <h2 className="mb-6 flex items-center text-2xl font-bold text-foreground">
-          <svg aria-hidden="true" className="mr-2 h-6 w-6 text-primary" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 20l-5.447-2.724A1 1 0 013 16.382V5.618a1 1 0 011.447-.894L9 7m0 13l6-3m-6 3V7m6 10l4.553 2.276A1 1 0 0021 18.382V7.618a1 1 0 00-.553-.894L15 4m0 13V4m0 0L9 7" />
-          </svg>
-          Supply chain journey
+          Supply chain journey & transaction proofs
         </h2>
 
         <div className="relative">
@@ -139,6 +232,7 @@ function TrackMaterialsPanel({
           <div className="space-y-8">
             {stages.map((stage, index) => {
               const isCompleted = stage.completed ?? Boolean(stage.data)
+              const txKey = `tx-${index}`
               return (
                 <div key={index} className="relative flex items-start">
                   <div className="relative z-10 flex h-16 w-16 shrink-0 items-center justify-center rounded-full bg-linear-to-br from-purple-500 to-pink-500 text-white shadow-lg [&>svg]:text-white">
@@ -159,21 +253,39 @@ function TrackMaterialsPanel({
                           </span>
                         )}
                       </h3>
-                      {stage.timestamp && (
-                        <span className="rounded-md bg-muted px-2.5 py-1 text-xs font-medium text-muted-foreground">
-                          Recorded: {stage.timestamp}
-                        </span>
-                      )}
+                      <div className="flex flex-wrap items-center gap-2">
+                        {stage.timestamp && (
+                          <span className="rounded-md bg-muted px-2.5 py-1 text-xs font-medium text-muted-foreground">
+                            {stage.timestamp}
+                          </span>
+                        )}
+                        {stage.txProof && (
+                          <button
+                            type="button"
+                            onClick={() => copyText(stage.txProof!.txHash, txKey, 'Transaction hash')}
+                            className="inline-flex items-center gap-1.5 rounded-md border bg-card px-2.5 py-1 font-mono text-xs text-foreground transition-colors hover:bg-accent"
+                          >
+                            <span>Block #{stage.txProof.blockNumber}</span>
+                            <span>·</span>
+                            <span>Tx {shortenHash(stage.txProof.txHash)}</span>
+                            {copiedKey === txKey ? (
+                              <Check aria-hidden="true" className="h-3 w-3 text-emerald-500" />
+                            ) : (
+                              <Copy aria-hidden="true" className="h-3 w-3 text-muted-foreground" />
+                            )}
+                          </button>
+                        )}
+                      </div>
                     </div>
 
                     {stage.data ? (
                       <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
                         <div className="rounded-lg border border-border bg-card p-3 shadow-sm">
-                          <div className="mb-1 text-xs text-muted-foreground">ID</div>
-                          <div className="font-semibold text-foreground">{String(stage.data.id)}</div>
+                          <div className="mb-1 text-xs text-muted-foreground">Actor ID</div>
+                          <div className="font-semibold text-foreground">#{String(stage.data.id)}</div>
                         </div>
                         <div className="rounded-lg border border-border bg-card p-3 shadow-sm">
-                          <div className="mb-1 text-xs text-muted-foreground">Name</div>
+                          <div className="mb-1 text-xs text-muted-foreground">Organization</div>
                           <div className="font-semibold text-foreground">{stage.data.name}</div>
                         </div>
                         <div className="rounded-lg border border-border bg-card p-3 shadow-sm">
@@ -181,7 +293,7 @@ function TrackMaterialsPanel({
                           <div className="font-semibold text-foreground">{stage.data.place}</div>
                         </div>
                         <div className="rounded-lg border border-border bg-card p-3 shadow-sm md:col-span-3">
-                          <div className="mb-1 text-xs text-muted-foreground">Address</div>
+                          <div className="mb-1 text-xs text-muted-foreground">Signer Wallet Address</div>
                           <div className="break-all font-mono text-xs text-foreground/90">{stage.data.addr}</div>
                         </div>
                       </div>
@@ -210,24 +322,41 @@ function TrackMaterialsPanel({
         </div>
       </div>
 
+      {/* Consumer QR Verification */}
       {showQr && (
         <div className="mb-6 rounded-2xl border border-border bg-card p-8 shadow-sm">
           <h2 className="mb-4 flex items-center text-2xl font-bold text-foreground">
-            QR verification code
+            Consumer QR Verification Link
           </h2>
           <div className="flex flex-col items-center">
             <div ref={qrWrapperRef} className="rounded-xl border border-purple-500/25 bg-muted/30 p-6 dark:border-purple-400/20">
               <div className="rounded-lg bg-white p-4 shadow-inner dark:bg-white">
-                <QRCodeCanvas value={JSON.stringify(qrPayload)} size={240} level="H" includeMargin={true} />
+                <QRCodeCanvas value={verificationUrl} size={230} level="H" includeMargin={true} />
               </div>
               <p className="mt-4 text-center text-sm font-semibold text-muted-foreground">
-                Scan to verify product metadata & stage
+                Scan to open live blockchain verification (no MetaMask required)
               </p>
             </div>
-            <Button type="button" variant="outline" onClick={handleDownloadQr} className="mt-4 gap-2">
-              <Download aria-hidden="true" className="h-4 w-4" />
-              Download QR PNG
-            </Button>
+            <p className="mt-3 break-all font-mono text-xs text-muted-foreground">{verificationUrl}</p>
+            <div className="mt-4 flex flex-wrap justify-center gap-3">
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => copyText(verificationUrl, 'qr-url', 'Verification link')}
+                className="gap-2"
+              >
+                {copiedKey === 'qr-url' ? (
+                  <Check aria-hidden="true" className="h-4 w-4 text-emerald-500" />
+                ) : (
+                  <Copy aria-hidden="true" className="h-4 w-4" />
+                )}
+                Copy Verification Link
+              </Button>
+              <Button type="button" variant="outline" onClick={handleDownloadQr} className="gap-2">
+                <Download aria-hidden="true" className="h-4 w-4" />
+                Download QR PNG
+              </Button>
+            </div>
           </div>
         </div>
       )}
@@ -251,11 +380,14 @@ function TrackMaterialsPanel({
 
 export default function TrackMaterials() {
   const router = useRouter()
-  const [currentAccount, setCurrentAccount] = useState('')
+  const [currentAccount, setCurrentAccount] = useState<string | null>(null)
+  const [isReadOnlyMode, setIsReadOnlyMode] = useState(false)
   const [loader, setLoader] = useState(true)
   const [supplyChain, setSupplyChain] = useState<ChainContract | null>(null)
   const [products, setProducts] = useState<{ [key: number]: ProductRow }>({})
+  const [metadataById, setMetadataById] = useState<{ [key: number]: ProductMetaRow }>({})
   const [timelines, setTimelines] = useState<{ [key: number]: ProductTimelineRow }>({})
+  const [eventProofs, setEventProofs] = useState<{ [key: number]: ProductEventProofs }>({})
   const [productStages, setProductStages] = useState<{ [key: number]: string }>({})
   const [productIdInput, setProductIdInput] = useState('')
   const [tableFilter, setTableFilter] = useState('')
@@ -268,16 +400,21 @@ export default function TrackMaterials() {
   const loadBlockchainData = useCallback(async () => {
     try {
       setLoader(true)
-      const { contract } = await getContract()
-      const account = await getActiveAccount()
+      const [{ contract, isReadOnlyRpc }, silentAcc] = await Promise.all([
+        getReadOnlyContract(),
+        getSilentAccount(),
+      ])
       setSupplyChain(contract)
-      setCurrentAccount(account)
+      setCurrentAccount(silentAcc)
+      setIsReadOnlyMode(isReadOnlyRpc || !silentAcc)
 
       const productCount = Number(await contract.methods.productCtr().call())
       const productsById: { [key: number]: ProductRow } = {}
       const stagesByProductId: { [key: number]: string } = {}
       const timelinesById: { [key: number]: ProductTimelineRow } = {}
+      const metaMap: { [key: number]: ProductMetaRow } = {}
       const hasTimelines = typeof contract.methods.ProductTimelines === 'function'
+      const hasMetadata = typeof contract.methods.ProductMetadata === 'function'
 
       for (let i = 0; i < productCount; i++) {
         const id = i + 1
@@ -294,11 +431,22 @@ export default function TrackMaterials() {
         } else {
           timelinesById[id] = emptyProductTimeline
         }
+        if (hasMetadata) {
+          try {
+            const mRaw = (await contract.methods.ProductMetadata(id).call()) as Record<string, unknown>
+            metaMap[id] = normalizeProductMeta(mRaw)
+          } catch {
+            metaMap[id] = emptyProductMeta
+          }
+        } else {
+          metaMap[id] = emptyProductMeta
+        }
       }
 
       setProducts(productsById)
       setProductStages(stagesByProductId)
       setTimelines(timelinesById)
+      setMetadataById(metaMap)
 
       const [rmsCtrRaw, manCtrRaw, disCtrRaw, retCtrRaw] = await Promise.all([
         contract.methods.supplierCtr().call(),
@@ -327,6 +475,18 @@ export default function TrackMaterials() {
       setMAN(manData)
       setDIS(disData)
       setRET(retData)
+
+      // Auto-open product if ?id=<productId> query parameter is present (from QR scan)
+      if (typeof window !== 'undefined') {
+        const queryId = new URLSearchParams(window.location.search).get('id')
+        const parsedQueryId = queryId ? parseChainProductId(queryId) : null
+        if (parsedQueryId && parsedQueryId <= productCount && productsById[parsedQueryId]) {
+          const proofs = await fetchProductEventProofs(contract, parsedQueryId)
+          setEventProofs((prev) => ({ ...prev, [parsedQueryId]: proofs }))
+          setProductIdInput(String(parsedQueryId))
+          setTrackedProductId(parsedQueryId)
+        }
+      }
     } catch (err: unknown) {
       console.error('Error loading blockchain data:', err)
       const parsedError = parseTransactionError(err)
@@ -348,14 +508,16 @@ export default function TrackMaterials() {
     if (!q) return ids
     return ids.filter((id) => {
       const p = products[id]
+      const batch = metadataById[id]?.batchCode ?? ''
       return (
         p.id.includes(q) ||
+        batch.toLowerCase().includes(q) ||
         p.name.toLowerCase().includes(q) ||
         p.description.toLowerCase().includes(q) ||
         (productStages[id] ?? '').toLowerCase().includes(q)
       )
     })
-  }, [products, productStages, tableFilter])
+  }, [products, metadataById, productStages, tableFilter])
 
   if (loader) {
     return (
@@ -383,6 +545,8 @@ export default function TrackMaterials() {
         showNotification('Product data not found. Wait for the list to load.', 'warning')
         return
       }
+      const proofs = await fetchProductEventProofs(supplyChain, chainProductId)
+      setEventProofs((prev) => ({ ...prev, [chainProductId]: proofs }))
       setProductIdInput(chainProductId.toString())
       setTrackedProductId(chainProductId)
     } catch (err: unknown) {
@@ -405,6 +569,9 @@ export default function TrackMaterials() {
   const resetTracking = () => {
     setTrackedProductId(null)
     setProductIdInput('')
+    if (typeof window !== 'undefined' && window.location.search) {
+      window.history.replaceState({}, '', window.location.pathname)
+    }
   }
 
   const stageIcons = {
@@ -443,6 +610,7 @@ export default function TrackMaterials() {
   if (trackedProductId !== null && products[trackedProductId]) {
     const p = products[trackedProductId]
     const tl = timelines[trackedProductId] ?? emptyProductTimeline
+    const proofs = eventProofs[trackedProductId] ?? {}
     const stageNum = Number(p.stage)
     const sellerId = Number(p.sellerId)
     const creatorProducer = tl.createdByProducerId > 0 ? man[tl.createdByProducerId] : undefined
@@ -454,6 +622,7 @@ export default function TrackMaterials() {
         completed: true,
         statusNote: 'Product batch registered on the blockchain — awaiting supplier handoff.',
         timestamp: formatChainTimestamp(tl.createdAt),
+        txProof: proofs.created,
         showArrow: stageNum >= 1,
         icon: stageIcons.created,
       },
@@ -465,6 +634,7 @@ export default function TrackMaterials() {
         data: rms[Number(p.supplierId)],
         completed: true,
         timestamp: formatChainTimestamp(tl.suppliedAt),
+        txProof: proofs.supplied,
         showArrow: stageNum >= 2,
         icon: stageIcons.rms,
       })
@@ -476,6 +646,7 @@ export default function TrackMaterials() {
         data: man[Number(p.producerId)],
         completed: true,
         timestamp: formatChainTimestamp(tl.processedAt),
+        txProof: proofs.processed,
         showArrow: stageNum >= 3,
         icon: stageIcons.manufacture,
       })
@@ -487,6 +658,7 @@ export default function TrackMaterials() {
         data: dis[Number(p.distributorId)],
         completed: true,
         timestamp: formatChainTimestamp(tl.distributedAt),
+        txProof: proofs.distributed,
         showArrow: true,
         icon: stageIcons.distribute,
       })
@@ -498,6 +670,7 @@ export default function TrackMaterials() {
               data: ret[sellerId],
               completed: true,
               timestamp: formatChainTimestamp(tl.listedAt),
+              txProof: proofs.listed,
               showArrow: stageNum >= 4,
               icon: stageIcons.retail,
             }
@@ -517,6 +690,7 @@ export default function TrackMaterials() {
         completed: true,
         statusNote: 'Verified final sale recorded on-chain by the listing seller.',
         timestamp: formatChainTimestamp(tl.soldAt),
+        txProof: proofs.sold,
         showArrow: false,
         icon: stageIcons.sold,
       })
@@ -527,7 +701,9 @@ export default function TrackMaterials() {
         <TrackMaterialsPanel
           chainProductId={trackedProductId}
           products={products}
+          metadataById={metadataById}
           productStages={productStages}
+          recallProof={proofs.recalled}
           showQr={true}
           stages={traceStages}
           onTrackAnother={resetTracking}
@@ -551,18 +727,24 @@ export default function TrackMaterials() {
               </div>
               <div>
                 <h1 className="text-3xl font-bold text-foreground">Track Materials</h1>
-                <p className="text-sm text-muted-foreground">Follow a product across the supply chain with timestamps & QR verification</p>
+                <p className="text-sm text-muted-foreground">
+                  Public consumer verification with Tx Hashes, keccak256 certificates, and QR links
+                </p>
               </div>
             </div>
             <Button type="button" variant="destructive" onClick={() => router.push('/')} className="flex items-center">
-              <svg aria-hidden="true" className="mr-2 h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6" />
-              </svg>
               Home
             </Button>
           </div>
-          <div className="font-mono text-xs text-muted-foreground">
-            Account: {currentAccount}
+          <div className="flex flex-wrap items-center gap-2 font-mono text-xs text-muted-foreground">
+            <span>
+              {currentAccount ? `Connected: ${currentAccount}` : 'Public Read-Only Mode (No wallet needed)'}
+            </span>
+            {isReadOnlyMode && (
+              <Badge variant="secondary" className="font-sans text-[11px]">
+                Zero-Gas Verification
+              </Badge>
+            )}
           </div>
         </div>
 
@@ -572,26 +754,32 @@ export default function TrackMaterials() {
             <CardTitle className="text-foreground">Look up product by ID</CardTitle>
           </CardHeader>
           <CardContent>
-            <form onSubmit={handlerSubmit} className="flex gap-3">
-              <div className="relative flex-1">
-                <label htmlFor="track-product-id" className="sr-only">
-                  Product ID
-                </label>
-                <Input
-                  id="track-product-id"
-                  className="py-6 text-base"
-                  type="text"
-                  inputMode="numeric"
-                  onChange={(e) => setProductIdInput(e.target.value)}
-                  placeholder="Enter product ID (e.g., 1, 2, 3…)"
-                  value={productIdInput}
-                  required
-                />
-              </div>
-              <Button type="submit" className="px-8 py-6">
-                Track
-              </Button>
-            </form>
+            <search>
+              <form onSubmit={handlerSubmit} className="flex gap-3">
+                <div className="relative flex-1">
+                  <label htmlFor="track-product-id" className="sr-only">
+                    Product ID
+                  </label>
+                  <Input
+                    id="track-product-id"
+                    name="id"
+                    className="py-6 text-base"
+                    type="text"
+                    inputMode="numeric"
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    onChange={(e) => setProductIdInput(e.target.value)}
+                    placeholder="Enter product ID (e.g., 1, 2, 3…)"
+                    value={productIdInput}
+                    required
+                  />
+                </div>
+                <Button type="submit" className="px-8 py-6">
+                  Track
+                </Button>
+              </form>
+            </search>
           </CardContent>
         </Card>
 
@@ -603,14 +791,19 @@ export default function TrackMaterials() {
               <Badge variant="secondary">Total: {Object.keys(products).length}</Badge>
             </div>
             {Object.keys(products).length > 0 && (
-              <Input
-                type="search"
-                aria-label="Filter products by name, description, or stage"
-                value={tableFilter}
-                onChange={(e) => setTableFilter(e.target.value)}
-                placeholder="Filter by name, description, or stage…"
-                className="max-w-xs"
-              />
+              <search className="w-full max-w-xs">
+                <Input
+                  type="search"
+                  name="filter"
+                  aria-label="Filter products by batch code, name, description, or stage"
+                  autoCorrect="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  value={tableFilter}
+                  onChange={(e) => setTableFilter(e.target.value)}
+                  placeholder="Filter by batch, name, or stage…"
+                />
+              </search>
             )}
           </CardHeader>
           <CardContent>
@@ -628,8 +821,8 @@ export default function TrackMaterials() {
                 <TableHeader>
                   <TableRow>
                     <TableHead>ID</TableHead>
+                    <TableHead>Batch Code</TableHead>
                     <TableHead>Name</TableHead>
-                    <TableHead>Description</TableHead>
                     <TableHead>Current Stage</TableHead>
                     <TableHead>Action</TableHead>
                   </TableRow>
@@ -637,15 +830,21 @@ export default function TrackMaterials() {
                 <TableBody>
                   {filteredProductIds.map((chainProductId) => {
                     const stage = productStages[chainProductId]
+                    const batch = metadataById[chainProductId]?.batchCode || `BATCH-${chainProductId}`
                     return (
                       <TableRow
                         key={chainProductId}
                         className="cursor-pointer hover:bg-muted/50"
                         onClick={() => trackProduct(chainProductId)}
                       >
-                        <TableCell className="font-semibold">{products[chainProductId].id}</TableCell>
-                        <TableCell className="font-medium">{products[chainProductId].name}</TableCell>
-                        <TableCell className="max-w-xs truncate">{products[chainProductId].description}</TableCell>
+                        <TableCell className="font-semibold">#{products[chainProductId].id}</TableCell>
+                        <TableCell className="font-mono text-xs">{batch}</TableCell>
+                        <TableCell>
+                          <div className="font-medium">{products[chainProductId].name}</div>
+                          <div className="max-w-xs truncate text-xs text-muted-foreground">
+                            {products[chainProductId].description}
+                          </div>
+                        </TableCell>
                         <TableCell>
                           <Badge className={getStageBadgeClass(stage)}>{stage}</Badge>
                         </TableCell>
@@ -659,7 +858,7 @@ export default function TrackMaterials() {
                             size="sm"
                             variant="outline"
                           >
-                            View Details
+                            Verify & Trace
                           </Button>
                         </TableCell>
                       </TableRow>

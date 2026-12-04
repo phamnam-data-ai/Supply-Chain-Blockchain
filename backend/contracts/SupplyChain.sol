@@ -56,6 +56,15 @@ contract SupplyChain {
         uint256 soldAt;
     }
 
+    struct ProductMeta {
+        string batchCode;
+        uint256 expiryDate;
+        bytes32 dataHash;
+        bool isRecalled;
+        string recallReason;
+        uint256 recalledAt;
+    }
+
     struct Actor {
         address addr;
         uint256 id;
@@ -66,14 +75,31 @@ contract SupplyChain {
 
     mapping(uint256 => Product) public ProductStock;
     mapping(uint256 => ProductTimeline) public ProductTimelines;
+    mapping(uint256 => ProductMeta) public ProductMetadata;
     mapping(uint256 => Actor) public SUPPLIERS;
     mapping(uint256 => Actor) public PRODUCERS;
     mapping(uint256 => Actor) public DISTRIBUTORS;
     mapping(uint256 => Actor) public SELLERS;
 
     event ActorAdded(uint256 indexed actorId, ROLE indexed role, address indexed actor, string name, string place);
-    event ProductAdded(uint256 indexed productId, string name, uint256 indexed producerId, uint256 timestamp);
+    event ProductAdded(
+        uint256 indexed productId,
+        string name,
+        string batchCode,
+        uint256 indexed producerId,
+        bytes32 dataHash,
+        uint256 timestamp
+    );
     event ProductStageUpdated(uint256 indexed productId, STAGE indexed stage, address indexed actor, uint256 timestamp);
+    event ProductRecalled(uint256 indexed productId, address indexed actor, string reason, uint256 timestamp);
+
+    modifier checkProductActive(uint256 _productId) {
+        require(_productId > 0 && _productId <= productCtr, "Invalid product id");
+        require(!ProductMetadata[_productId].isRecalled, "Product recalled");
+        uint256 exp = ProductMetadata[_productId].expiryDate;
+        require(exp == 0 || block.timestamp <= exp, "Product expired");
+        _;
+    }
 
     function addActor(
         address _address,
@@ -125,12 +151,30 @@ contract SupplyChain {
     }
 
     function addProduct(string memory _name, string memory _description) public {
+        addProductWithDetails(_name, _description, "", 0);
+    }
+
+    function addProductWithDetails(
+        string memory _name,
+        string memory _description,
+        string memory _batchCode,
+        uint256 _expiryDate
+    ) public {
         require(supplierCtr > 0 && producerCtr > 0 && distributorCtr > 0 && sellerCtr > 0, "All roles required");
         uint256 _producerId = findProducer(msg.sender);
         require(_producerId > 0, "Not producer");
         require(bytes(_name).length > 0, "Product name required");
+        require(_expiryDate == 0 || _expiryDate > block.timestamp, "Expiry must be in future");
 
         productCtr++;
+        string memory finalBatch = bytes(_batchCode).length > 0
+            ? _batchCode
+            : string(abi.encodePacked("BATCH-", uintToString(productCtr)));
+
+        bytes32 certHash = keccak256(
+            abi.encodePacked(productCtr, _name, _description, finalBatch, _expiryDate, _producerId, block.timestamp)
+        );
+
         ProductStock[productCtr] = Product(
             productCtr,
             _name,
@@ -150,11 +194,19 @@ contract SupplyChain {
             listedAt: 0,
             soldAt: 0
         });
-        emit ProductAdded(productCtr, _name, _producerId, block.timestamp);
+        ProductMetadata[productCtr] = ProductMeta({
+            batchCode: finalBatch,
+            expiryDate: _expiryDate,
+            dataHash: certHash,
+            isRecalled: false,
+            recallReason: "",
+            recalledAt: 0
+        });
+
+        emit ProductAdded(productCtr, _name, finalBatch, _producerId, certHash, block.timestamp);
     }
 
-    function supplyProduct(uint256 _productId) public {
-        require(_productId > 0 && _productId <= productCtr, "Invalid product id");
+    function supplyProduct(uint256 _productId) public checkProductActive(_productId) {
         uint256 _id = findSupplier(msg.sender);
         require(_id > 0, "Not supplier");
         require(ProductStock[_productId].stage == STAGE.Created, "Wrong stage");
@@ -164,8 +216,7 @@ contract SupplyChain {
         emit ProductStageUpdated(_productId, STAGE.Processing, msg.sender, block.timestamp);
     }
 
-    function processProduct(uint256 _productId) public {
-        require(_productId > 0 && _productId <= productCtr, "Invalid product id");
+    function processProduct(uint256 _productId) public checkProductActive(_productId) {
         uint256 _id = findProducer(msg.sender);
         require(_id > 0, "Not producer");
         require(ProductStock[_productId].stage == STAGE.Processing, "Wrong stage");
@@ -175,8 +226,7 @@ contract SupplyChain {
         emit ProductStageUpdated(_productId, STAGE.InTransit, msg.sender, block.timestamp);
     }
 
-    function distributeProduct(uint256 _productId) public {
-        require(_productId > 0 && _productId <= productCtr, "Invalid product id");
+    function distributeProduct(uint256 _productId) public checkProductActive(_productId) {
         uint256 _id = findDistributor(msg.sender);
         require(_id > 0, "Not distributor");
         require(ProductStock[_productId].stage == STAGE.InTransit, "Wrong stage");
@@ -186,8 +236,7 @@ contract SupplyChain {
         emit ProductStageUpdated(_productId, STAGE.ForSale, msg.sender, block.timestamp);
     }
 
-    function listForSale(uint256 _productId) public {
-        require(_productId > 0 && _productId <= productCtr, "Invalid product id");
+    function listForSale(uint256 _productId) public checkProductActive(_productId) {
         uint256 _id = findSeller(msg.sender);
         require(_id > 0, "Not seller");
         require(ProductStock[_productId].stage == STAGE.ForSale, "Wrong stage");
@@ -197,8 +246,7 @@ contract SupplyChain {
         emit ProductStageUpdated(_productId, STAGE.ForSale, msg.sender, block.timestamp);
     }
 
-    function markProductSold(uint256 _productId) public {
-        require(_productId > 0 && _productId <= productCtr, "Invalid product id");
+    function markProductSold(uint256 _productId) public checkProductActive(_productId) {
         uint256 _id = findSeller(msg.sender);
         require(_id > 0, "Not seller");
         require(ProductStock[_productId].stage == STAGE.ForSale, "Wrong stage");
@@ -209,10 +257,34 @@ contract SupplyChain {
         emit ProductStageUpdated(_productId, STAGE.Sold, msg.sender, block.timestamp);
     }
 
+    function recallProduct(uint256 _productId, string memory _reason) public {
+        require(_productId > 0 && _productId <= productCtr, "Invalid product id");
+        require(!ProductMetadata[_productId].isRecalled, "Already recalled");
+        require(bytes(_reason).length > 0, "Recall reason required");
+
+        uint256 callerProducerId = findProducer(msg.sender);
+        bool isCreatorProducer = callerProducerId > 0 &&
+            callerProducerId == ProductTimelines[_productId].createdByProducerId;
+        require(msg.sender == owner || isCreatorProducer, "Only owner or creator producer");
+
+        ProductMetadata[_productId].isRecalled = true;
+        ProductMetadata[_productId].recallReason = _reason;
+        ProductMetadata[_productId].recalledAt = block.timestamp;
+
+        emit ProductRecalled(_productId, msg.sender, _reason, block.timestamp);
+    }
+
     function showStage(uint256 _productId) public view returns (string memory) {
         require(productCtr > 0, "No products");
         require(_productId > 0 && _productId <= productCtr, "Invalid product id");
+        if (ProductMetadata[_productId].isRecalled) {
+            return "Recalled";
+        }
         STAGE stage = ProductStock[_productId].stage;
+        uint256 exp = ProductMetadata[_productId].expiryDate;
+        if (stage != STAGE.Sold && exp > 0 && block.timestamp > exp) {
+            return "Expired";
+        }
         if (stage == STAGE.Created) return "Product Created";
         if (stage == STAGE.Processing) return "Processing Stage";
         if (stage == STAGE.InTransit) return "In Transit Stage";
@@ -265,5 +337,22 @@ contract SupplyChain {
             if (SELLERS[i].addr == _address) return SELLERS[i].id;
         }
         return 0;
+    }
+
+    function uintToString(uint256 _value) private pure returns (string memory) {
+        if (_value == 0) return "0";
+        uint256 temp = _value;
+        uint256 digits;
+        while (temp != 0) {
+            digits++;
+            temp /= 10;
+        }
+        bytes memory buffer = new bytes(digits);
+        while (_value != 0) {
+            digits -= 1;
+            buffer[digits] = bytes1(uint8(48 + uint256(_value % 10)));
+            _value /= 10;
+        }
+        return string(buffer);
     }
 }

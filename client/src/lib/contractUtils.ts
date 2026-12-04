@@ -1,4 +1,4 @@
-import { getActiveAccount, getContract } from './web3'
+import { getActiveAccount, getReadOnlyContract } from './web3'
 
 export interface ActorRoleFlags {
   isOwner: boolean
@@ -16,10 +16,11 @@ const emptyRoleFlags: ActorRoleFlags = {
   isSeller: false,
 }
 
-export const checkIsOwner = async (): Promise<boolean> => {
+export const checkIsOwner = async (addressOverride?: string | null): Promise<boolean> => {
   try {
-    const { contract } = await getContract()
-    const account = await getActiveAccount()
+    const { contract } = await getReadOnlyContract()
+    const account = addressOverride ?? (await getActiveAccount())
+    if (!account) return false
     const owner = String(await contract.methods.owner().call())
     return owner.toLowerCase() === account.toLowerCase()
   } catch (err) {
@@ -30,7 +31,7 @@ export const checkIsOwner = async (): Promise<boolean> => {
 
 export const getContractOwner = async (): Promise<string | null> => {
   try {
-    const { contract } = await getContract()
+    const { contract } = await getReadOnlyContract()
     return String(await contract.methods.owner().call())
   } catch (err) {
     console.error('Error getting owner:', err)
@@ -39,10 +40,11 @@ export const getContractOwner = async (): Promise<string | null> => {
 }
 
 /** Fetch all role flags for an address (uses `getActorRoles` with fallback for older deployments). */
-export const getWalletRoleFlags = async (addressOverride?: string): Promise<ActorRoleFlags> => {
+export const getWalletRoleFlags = async (addressOverride?: string | null): Promise<ActorRoleFlags> => {
   try {
-    const { contract } = await getContract()
+    const { contract } = await getReadOnlyContract()
     const account = addressOverride ?? (await getActiveAccount())
+    if (!account) return emptyRoleFlags
     const normalized = account.toLowerCase()
 
     if (typeof contract.methods.getActorRoles === 'function') {

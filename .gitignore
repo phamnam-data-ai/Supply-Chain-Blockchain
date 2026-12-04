@@ -29,6 +29,8 @@ yarn-error.log*
 node_modules/
 backend/cache/
 backend/dist/
+backend/gasReporterOutput.json
+gasReporterOutput.json
 client/.next/
 client/out/
 client/src/artifacts/build-info/

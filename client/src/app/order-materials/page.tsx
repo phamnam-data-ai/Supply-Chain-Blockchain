@@ -2,8 +2,8 @@
 
 import { useState, useEffect, useCallback } from 'react'
 import { useRouter } from 'next/navigation'
-import { getActiveAccount, getContract } from '@/lib/web3'
-import { checkIsRegisteredProducer } from '@/lib/contractUtils'
+import { getActiveAccount, getContract, getReadOnlyContract, getSilentAccount } from '@/lib/web3'
+import { getWalletRoleFlags } from '@/lib/contractUtils'
 import { parseTransactionError } from '@/lib/errorUtils'
 import { showNotification } from '@/components/Notification'
 import { DashboardPageShell } from '@/components/dashboard/page-shell'
@@ -21,23 +21,28 @@ import {
   TableRow,
 } from '@/components/ui/table'
 import {
+  type ProductMetaRow,
   type ProductRow,
+  emptyProductMeta,
+  formatChainDate,
   formatChainTimestamp,
   getStageBadgeClass,
   normalizeProduct,
+  normalizeProductMeta,
   normalizeTimeline,
+  shortenHash,
 } from '@/lib/supplyChain'
-
-type ChainContract = Awaited<ReturnType<typeof getContract>>['contract']
 
 export default function OrderMaterials() {
   const router = useRouter()
   const [currentAccount, setCurrentAccount] = useState('')
   const [loader, setLoader] = useState(true)
-  const [supplyChain, setSupplyChain] = useState<ChainContract | null>(null)
   const [products, setProducts] = useState<{ [key: number]: ProductRow }>({})
+  const [metadataById, setMetadataById] = useState<{ [key: number]: ProductMetaRow }>({})
   const [createdTimes, setCreatedTimes] = useState<{ [key: number]: string | null }>({})
   const [productName, setProductName] = useState('')
+  const [batchCode, setBatchCode] = useState('')
+  const [expiryDateInput, setExpiryDateInput] = useState('')
   const [productDescription, setProductDescription] = useState('')
   const [productStages, setProductStages] = useState<{ [key: number]: string }>({})
   const [isProducer, setIsProducer] = useState(false)
@@ -52,17 +57,17 @@ export default function OrderMaterials() {
   const loadBlockchainData = useCallback(async () => {
     try {
       setLoader(true)
-      const { contract } = await getContract()
-      const account = await getActiveAccount()
-      setSupplyChain(contract)
-      setCurrentAccount(account)
+      const [{ contract }, silentAcc] = await Promise.all([getReadOnlyContract(), getSilentAccount()])
+      setCurrentAccount(silentAcc ?? '')
 
       const productCount = Number(await contract.methods.productCtr().call())
       const productsById: { [key: number]: ProductRow } = {}
       const stagesByProductId: { [key: number]: string } = {}
       const timesByProductId: { [key: number]: string | null } = {}
+      const metaMap: { [key: number]: ProductMetaRow } = {}
 
       const hasTimelines = typeof contract.methods.ProductTimelines === 'function'
+      const hasMetadata = typeof contract.methods.ProductMetadata === 'function'
 
       for (let i = 0; i < productCount; i++) {
         const id = i + 1
@@ -77,18 +82,29 @@ export default function OrderMaterials() {
             timesByProductId[id] = null
           }
         }
+        if (hasMetadata) {
+          try {
+            const mRaw = (await contract.methods.ProductMetadata(id).call()) as Record<string, unknown>
+            metaMap[id] = normalizeProductMeta(mRaw)
+          } catch {
+            metaMap[id] = emptyProductMeta
+          }
+        } else {
+          metaMap[id] = emptyProductMeta
+        }
       }
 
       setProducts(productsById)
       setProductStages(stagesByProductId)
       setCreatedTimes(timesByProductId)
+      setMetadataById(metaMap)
 
-      const [supplierCount, producerCount, distributorCount, sellerCount, producerStatus] = await Promise.all([
+      const [supplierCount, producerCount, distributorCount, sellerCount, roleFlags] = await Promise.all([
         contract.methods.supplierCtr().call(),
         contract.methods.producerCtr().call(),
         contract.methods.distributorCtr().call(),
         contract.methods.sellerCtr().call(),
-        checkIsRegisteredProducer(),
+        silentAcc ? getWalletRoleFlags(silentAcc) : Promise.resolve(null),
       ])
 
       setRoleCounts({
@@ -97,7 +113,7 @@ export default function OrderMaterials() {
         distributor: Number(distributorCount),
         seller: Number(sellerCount),
       })
-      setIsProducer(producerStatus)
+      setIsProducer(Boolean(roleFlags?.isProducer))
     } catch (err: unknown) {
       console.error('Error loading blockchain data:', err)
       const parsedError = parseTransactionError(err)
@@ -117,25 +133,44 @@ export default function OrderMaterials() {
     event.preventDefault()
     const trimmedName = productName.trim()
     const trimmedDesc = productDescription.trim()
+    const trimmedBatch = batchCode.trim()
     if (!trimmedName || !trimmedDesc) {
       showNotification('Product name and description are required.', 'error')
       return
     }
 
-    setIsSubmitting(true)
-    try {
-      if (!supplyChain) {
-        showNotification('Contract not ready. Refresh the page.', 'error')
+    let expiryUnix = 0
+    if (expiryDateInput) {
+      const parsedMs = Date.parse(`${expiryDateInput}T23:59:59`)
+      if (Number.isNaN(parsedMs) || parsedMs <= Date.now()) {
+        showNotification('Expiry date must be a valid future date.', 'error')
         return
       }
+      expiryUnix = Math.floor(parsedMs / 1000)
+    }
+
+    setIsSubmitting(true)
+    try {
+      const { contract: writeContract } = await getContract()
       const account = await getActiveAccount()
       setCurrentAccount(account)
-      const receipt = await supplyChain.methods.addProduct(trimmedName, trimmedDesc).send({ from: account })
+
+      let receipt
+      if (typeof writeContract.methods.addProductWithDetails === 'function') {
+        receipt = await writeContract.methods
+          .addProductWithDetails(trimmedName, trimmedDesc, trimmedBatch, expiryUnix)
+          .send({ from: account })
+      } else {
+        receipt = await writeContract.methods.addProduct(trimmedName, trimmedDesc).send({ from: account })
+      }
+
       if (receipt) {
         void loadBlockchainData()
         setProductName('')
+        setBatchCode('')
+        setExpiryDateInput('')
         setProductDescription('')
-        showNotification('Product added on chain.', 'success')
+        showNotification('Product batch registered on-chain with cryptographic certificate.', 'success')
       }
     } catch (err: unknown) {
       console.error('Transaction error:', err)
@@ -176,7 +211,9 @@ export default function OrderMaterials() {
               </div>
               <div>
                 <h1 className="text-3xl font-bold text-foreground">Order Materials</h1>
-                <p className="text-sm text-muted-foreground">Add products the supply chain will move through stages</p>
+                <p className="text-sm text-muted-foreground">
+                  Register new product batches with lot codes, expiry protection, and keccak256 certificates
+                </p>
               </div>
             </div>
             <Button
@@ -185,9 +222,6 @@ export default function OrderMaterials() {
               className="border-destructive/50 text-destructive hover:bg-destructive/10"
               onClick={() => router.push('/')}
             >
-              <svg aria-hidden="true" className="mr-2 h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6" />
-              </svg>
               Home
             </Button>
           </div>
@@ -207,16 +241,14 @@ export default function OrderMaterials() {
               <div className="ml-3 flex-1">
                 <h2 className="mb-2 font-bold text-foreground">Access restricted</h2>
                 <p className="mb-2 text-sm text-muted-foreground">
-                  Only a registered <span className="font-semibold text-foreground">producer</span> can call{' '}
-                  <span className="font-mono">addProduct</span>. Connect the wallet registered as a producer, or register this address on{' '}
+                  Only a registered <span className="font-semibold text-foreground">producer</span> can create product
+                  batches on-chain. Connect the wallet registered as a producer, or register this address on{' '}
                   <span className="font-semibold text-foreground">Register Roles</span>.
                 </p>
-                <div className="mt-3 space-y-1 text-xs text-muted-foreground">
-                  <p>
-                    <span className="font-semibold text-foreground">Your account:</span>{' '}
-                    <span className="font-mono">{currentAccount}</span>
-                  </p>
-                </div>
+                <p className="mt-2 text-xs text-muted-foreground">
+                  <span className="font-semibold text-foreground">Your account:</span>{' '}
+                  <span className="font-mono">{currentAccount}</span>
+                </p>
               </div>
             </div>
           </div>
@@ -224,20 +256,10 @@ export default function OrderMaterials() {
 
         {isProducer && !rolesReady && (
           <div className="mb-6 rounded-xl border border-amber-500/30 bg-amber-500/10 p-5 shadow-sm dark:bg-amber-500/15">
-            <div className="mb-4 flex items-start">
-              <div className="shrink-0">
-                <svg aria-hidden="true" className="h-6 w-6 text-amber-600 dark:text-amber-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
-                </svg>
-              </div>
-              <div className="ml-3 flex-1">
-                <h2 className="mb-2 font-bold text-foreground">Requirements not met</h2>
-                <p className="text-sm text-muted-foreground">
-                  The contract requires at least one supplier, producer, distributor, and seller before{' '}
-                  <span className="font-mono">addProduct</span>.
-                </p>
-              </div>
-            </div>
+            <h2 className="mb-2 font-bold text-foreground">Requirements not met</h2>
+            <p className="text-sm text-muted-foreground">
+              Register at least one supplier, producer, distributor, and seller before creating a batch.
+            </p>
             <div className="mt-4 grid grid-cols-2 gap-3 md:grid-cols-4">
               {(
                 [
@@ -266,40 +288,81 @@ export default function OrderMaterials() {
 
         <Card className="mb-6 shadow-sm">
           <CardHeader>
-            <CardTitle>Add product</CardTitle>
+            <CardTitle>Create Product Batch</CardTitle>
           </CardHeader>
           <CardContent>
             <form onSubmit={handleCreateProduct} className="space-y-4">
-              <div>
-                <label htmlFor="product-name" className="mb-1.5 block text-sm font-semibold text-foreground">
-                  Product Name
-                </label>
-                <Input
-                  id="product-name"
-                  type="text"
-                  onChange={(e) => setProductName(e.target.value)}
-                  placeholder="e.g., Amoxicillin 500mg — Batch A"
-                  value={productName}
-                  required
-                  disabled={isSubmitting}
-                />
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+                <div className="md:col-span-1">
+                  <label htmlFor="product-name" className="mb-1.5 block text-sm font-semibold text-foreground">
+                    Product Name *
+                  </label>
+                  <Input
+                    id="product-name"
+                    name="productName"
+                    type="text"
+                    onChange={(e) => setProductName(e.target.value)}
+                    placeholder="e.g., Cà phê rang xay Arabica 500g"
+                    value={productName}
+                    required
+                    disabled={isSubmitting}
+                  />
+                </div>
+                <div>
+                  <label htmlFor="batch-code" className="mb-1.5 block text-sm font-semibold text-foreground">
+                    Batch / Lot Code
+                  </label>
+                  <Input
+                    id="batch-code"
+                    name="batchCode"
+                    type="text"
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    onChange={(e) => setBatchCode(e.target.value)}
+                    placeholder="e.g., LOT-CF-2026-01 (auto if empty)"
+                    value={batchCode}
+                    disabled={isSubmitting}
+                    className="font-mono text-sm"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="expiry-date" className="mb-1.5 block text-sm font-semibold text-foreground">
+                    Expiry Date (Optional)
+                  </label>
+                  <Input
+                    id="expiry-date"
+                    name="expiryDate"
+                    type="date"
+                    aria-describedby="expiry-hint"
+                    onChange={(e) => setExpiryDateInput(e.target.value)}
+                    value={expiryDateInput}
+                    disabled={isSubmitting}
+                  />
+                  <p id="expiry-hint" className="mt-1 text-xs text-muted-foreground">
+                    Smart contract blocks stage transitions automatically once expired.
+                  </p>
+                </div>
               </div>
+
               <div>
                 <label htmlFor="product-description" className="mb-1.5 block text-sm font-semibold text-foreground">
-                  Batch / Origin Description
+                  Origin & Quality Specification *
                 </label>
                 <Textarea
                   id="product-description"
+                  name="productDescription"
                   onChange={(e) => setProductDescription(e.target.value)}
-                  placeholder="Enter batch code, quantity, storage notes, or origin details"
+                  placeholder="e.g., Cầu Đất, Đà Lạt — Rang mộc Medium, đóng gói túi van 1 chiều 500g"
                   value={productDescription}
                   required
                   disabled={isSubmitting}
-                  rows={4}
+                  rows={3}
                 />
               </div>
+
               <Button type="submit" className="w-full" disabled={!isProducer || !rolesReady || isSubmitting}>
-                {isSubmitting ? 'Submitting…' : 'Add product'}
+                {isSubmitting ? 'Signing & Recording on Blockchain…' : 'Register Batch On-Chain'}
               </Button>
             </form>
           </CardContent>
@@ -307,34 +370,48 @@ export default function OrderMaterials() {
 
         <Card className="shadow-sm">
           <CardHeader className="flex flex-row items-center justify-between">
-            <CardTitle>Products</CardTitle>
+            <CardTitle>On-Chain Product Batches</CardTitle>
             <Badge variant="secondary">Total: {Object.keys(products).length}</Badge>
           </CardHeader>
           <CardContent>
             {Object.keys(products).length === 0 ? (
-              <p className="text-sm text-muted-foreground">No products yet. Add one above, then advance stages on Supply Materials.</p>
+              <p className="text-sm text-muted-foreground">
+                No batches yet. Register one above, then advance stages on Supply Materials.
+              </p>
             ) : (
               <Table>
                 <TableHeader>
                   <TableRow>
                     <TableHead>ID</TableHead>
+                    <TableHead>Batch Code</TableHead>
                     <TableHead>Name</TableHead>
-                    <TableHead>Description</TableHead>
-                    <TableHead>Created On</TableHead>
+                    <TableHead>Cert Hash (keccak256)</TableHead>
+                    <TableHead>Created / Expiry</TableHead>
                     <TableHead>Current stage</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
                   {Object.keys(products).map((key) => {
-                    const chainProductId = Number.parseInt(key, 10)
-                    const stage = productStages[chainProductId]
+                    const id = Number.parseInt(key, 10)
+                    const stage = productStages[id]
+                    const meta = metadataById[id]
+                    const expStr = formatChainDate(meta?.expiryDate)
                     return (
                       <TableRow key={key}>
-                        <TableCell className="font-medium">{products[chainProductId].id}</TableCell>
-                        <TableCell className="font-medium">{products[chainProductId].name}</TableCell>
-                        <TableCell className="max-w-xs truncate">{products[chainProductId].description}</TableCell>
+                        <TableCell className="font-semibold">#{products[id].id}</TableCell>
+                        <TableCell className="font-mono text-xs">{meta?.batchCode || `BATCH-${id}`}</TableCell>
+                        <TableCell>
+                          <div className="font-medium">{products[id].name}</div>
+                          <div className="max-w-xs truncate text-xs text-muted-foreground">
+                            {products[id].description}
+                          </div>
+                        </TableCell>
+                        <TableCell className="font-mono text-xs text-muted-foreground">
+                          {meta?.dataHash ? shortenHash(meta.dataHash) : '—'}
+                        </TableCell>
                         <TableCell className="text-xs text-muted-foreground">
-                          {createdTimes[chainProductId] ?? '—'}
+                          <div>{createdTimes[id] ?? '—'}</div>
+                          {expStr && <div className="text-[11px]">EXP: {expStr}</div>}
                         </TableCell>
                         <TableCell>
                           <Badge className={getStageBadgeClass(stage)}>{stage}</Badge>

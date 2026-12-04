@@ -2,8 +2,8 @@
 
 import { useState, useEffect, useCallback } from 'react'
 import { useRouter } from 'next/navigation'
-import { getActiveAccount, getContract } from '@/lib/web3'
-import { checkIsOwner, getContractOwner } from '@/lib/contractUtils'
+import { getActiveAccount, getContract, getReadOnlyContract, getSilentAccount } from '@/lib/web3'
+import { getContractOwner } from '@/lib/contractUtils'
 import { parseTransactionError } from '@/lib/errorUtils'
 import { showNotification } from '@/components/Notification'
 import { DashboardPageShell } from '@/components/dashboard/page-shell'
@@ -28,8 +28,6 @@ interface Role {
   role?: string
 }
 
-type ChainContract = Awaited<ReturnType<typeof getContract>>['contract']
-
 const ETH_ADDRESS_REGEX = /^0x[a-fA-F0-9]{40}$/
 
 export default function RegisterRoles() {
@@ -37,7 +35,6 @@ export default function RegisterRoles() {
   const [currentAccount, setCurrentAccount] = useState('')
   const [loading, setLoading] = useState(true)
   const [isSubmitting, setIsSubmitting] = useState(false)
-  const [supplyChain, setSupplyChain] = useState<ChainContract | null>(null)
   const [isOwner, setIsOwner] = useState(false)
   const [contractOwner, setContractOwner] = useState<string>('')
   const [roles, setRoles] = useState<{
@@ -62,10 +59,8 @@ export default function RegisterRoles() {
   const loadBlockchainData = useCallback(async () => {
     try {
       setLoading(true)
-      const { contract } = await getContract()
-      const account = await getActiveAccount()
-      setSupplyChain(contract)
-      setCurrentAccount(account)
+      const [{ contract }, silentAcc] = await Promise.all([getReadOnlyContract(), getSilentAccount()])
+      setCurrentAccount(silentAcc ?? '')
 
       const [rmsCountRaw, manCountRaw, disCountRaw, retCountRaw] = await Promise.all([
         contract.methods.supplierCtr().call(),
@@ -79,18 +74,21 @@ export default function RegisterRoles() {
       const disCount = Number(disCountRaw)
       const retCount = Number(retCountRaw)
 
-      const [rms, man, dis, ret, ownerStatus, owner] = await Promise.all([
+      const [rms, man, dis, ret, owner] = await Promise.all([
         Promise.all(Array.from({ length: rmsCount }, (_, i) => contract.methods.SUPPLIERS(i + 1).call() as Promise<Role>)),
         Promise.all(Array.from({ length: manCount }, (_, i) => contract.methods.PRODUCERS(i + 1).call() as Promise<Role>)),
         Promise.all(Array.from({ length: disCount }, (_, i) => contract.methods.DISTRIBUTORS(i + 1).call() as Promise<Role>)),
         Promise.all(Array.from({ length: retCount }, (_, i) => contract.methods.SELLERS(i + 1).call() as Promise<Role>)),
-        checkIsOwner(),
         getContractOwner(),
       ])
 
       setRoles({ rms, man, dis, ret })
-      setIsOwner(ownerStatus)
-      if (owner) setContractOwner(owner)
+      if (owner) {
+        setContractOwner(owner)
+        setIsOwner(Boolean(silentAcc && owner.toLowerCase() === silentAcc.toLowerCase()))
+      } else {
+        setIsOwner(false)
+      }
     } catch (err: unknown) {
       console.error('Error loading blockchain data:', err)
       const parsedError = parseTransactionError(err)
@@ -132,25 +130,22 @@ export default function RegisterRoles() {
 
     setIsSubmitting(true)
     try {
-      if (!supplyChain) {
-        showNotification('Contract not ready. Refresh the page.', 'error')
-        return
-      }
+      const { contract: writeContract } = await getContract()
       const account = await getActiveAccount()
       setCurrentAccount(account)
       let receipt
       switch (type) {
         case 'rms':
-          receipt = await supplyChain.methods.addSupplier(trimmedAddress, trimmedName, trimmedPlace).send({ from: account })
+          receipt = await writeContract.methods.addSupplier(trimmedAddress, trimmedName, trimmedPlace).send({ from: account })
           break
         case 'man':
-          receipt = await supplyChain.methods.addProducer(trimmedAddress, trimmedName, trimmedPlace).send({ from: account })
+          receipt = await writeContract.methods.addProducer(trimmedAddress, trimmedName, trimmedPlace).send({ from: account })
           break
         case 'dis':
-          receipt = await supplyChain.methods.addDistributor(trimmedAddress, trimmedName, trimmedPlace).send({ from: account })
+          receipt = await writeContract.methods.addDistributor(trimmedAddress, trimmedName, trimmedPlace).send({ from: account })
           break
         case 'ret':
-          receipt = await supplyChain.methods.addSeller(trimmedAddress, trimmedName, trimmedPlace).send({ from: account })
+          receipt = await writeContract.methods.addSeller(trimmedAddress, trimmedName, trimmedPlace).send({ from: account })
           break
         default:
           showNotification('Invalid role type selected', 'error')
@@ -347,6 +342,10 @@ export default function RegisterRoles() {
                   type="text"
                   name="address"
                   placeholder="0x..."
+                  autoComplete="off"
+                  autoCorrect="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
                   onChange={handleInputChange}
                   value={newRole.address}
                   required

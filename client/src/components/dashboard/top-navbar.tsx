@@ -174,14 +174,19 @@ export function DashboardTopNav({
 
         <div className="flex flex-1 items-center justify-end gap-2 sm:gap-3">
           {typeof search === "string" && onSearchChange ? (
-            <Input
-              type="search"
-              aria-label="Search route or stage"
-              value={search}
-              onChange={(event) => onSearchChange(event.target.value)}
-              placeholder="Search route or stage..."
-              className="hidden max-w-xs sm:block"
-            />
+            <search className="hidden max-w-xs flex-1 sm:block">
+              <Input
+                type="search"
+                name="dashboard-search"
+                aria-label="Search route or stage"
+                autoCorrect="off"
+                autoCapitalize="none"
+                spellCheck={false}
+                value={search}
+                onChange={(event) => onSearchChange(event.target.value)}
+                placeholder="Search route or stage..."
+              />
+            </search>
           ) : null}
           <ThemeToggle />
 

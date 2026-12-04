@@ -2,7 +2,8 @@
 
 import { useState, useEffect, useCallback, useMemo } from 'react'
 import { useRouter } from 'next/navigation'
-import { getActiveAccount, getContract } from '@/lib/web3'
+import { AlertTriangle } from 'lucide-react'
+import { getActiveAccount, getContract, getReadOnlyContract, getSilentAccount } from '@/lib/web3'
 import { type ActorRoleFlags, getWalletRoleFlags } from '@/lib/contractUtils'
 import { parseTransactionError } from '@/lib/errorUtils'
 import { showNotification } from '@/components/Notification'
@@ -20,25 +21,27 @@ import {
   TableRow,
 } from '@/components/ui/table'
 import {
+  type ProductMetaRow,
   type ProductRow,
+  emptyProductMeta,
   getStageBadgeClass,
   normalizeProduct,
+  normalizeProductMeta,
   parseChainProductId,
 } from '@/lib/supplyChain'
 
-type ChainContract = Awaited<ReturnType<typeof getContract>>['contract']
-
-/** Determines which step (1..5, or 0 if already sold) comes next for a ProductRow. */
-function getNextStepForProduct(p: ProductRow | undefined): number {
+/** Determines which step (1..5, or 0 if terminal/locked) comes next for a ProductRow. */
+function getNextStepForProduct(p: ProductRow | undefined, stageLabel?: string): number {
   if (!p) return 0
+  if (stageLabel === 'Recalled' || stageLabel === 'Expired') return 0
   const stageNum = Number(p.stage)
-  if (stageNum === 0) return 1 // Created -> Step 1: Supplier handoff
-  if (stageNum === 1) return 2 // Processing -> Step 2: Producer processing
-  if (stageNum === 2) return 3 // InTransit -> Step 3: Distribution
+  if (stageNum === 0) return 1
+  if (stageNum === 1) return 2
+  if (stageNum === 2) return 3
   if (stageNum === 3) {
-    return Number(p.sellerId) === 0 ? 4 : 5 // ForSale unlisted -> Step 4, listed -> Step 5
+    return Number(p.sellerId) === 0 ? 4 : 5
   }
-  return 0 // Sold
+  return 0
 }
 
 export default function SupplyMaterials() {
@@ -47,38 +50,50 @@ export default function SupplyMaterials() {
   const [walletRoles, setWalletRoles] = useState<ActorRoleFlags | null>(null)
   const [loader, setLoader] = useState(true)
   const [isSubmitting, setIsSubmitting] = useState(false)
-  const [supplyChain, setSupplyChain] = useState<ChainContract | null>(null)
   const [products, setProducts] = useState<{ [key: number]: ProductRow }>({})
+  const [metadataById, setMetadataById] = useState<{ [key: number]: ProductMetaRow }>({})
   const [productStages, setProductStages] = useState<{ [key: number]: string }>({})
   const [productId, setProductId] = useState('')
+  const [recallReason, setRecallReason] = useState('')
 
   const loadBlockchainData = useCallback(async () => {
     try {
       setLoader(true)
-      const { contract } = await getContract()
-      const account = await getActiveAccount()
-      setSupplyChain(contract)
-      setCurrentAccount(account)
+      const [{ contract }, silentAcc] = await Promise.all([getReadOnlyContract(), getSilentAccount()])
+      setCurrentAccount(silentAcc ?? '')
 
       const [productCountRaw, flags] = await Promise.all([
         contract.methods.productCtr().call(),
-        getWalletRoleFlags(account),
+        silentAcc ? getWalletRoleFlags(silentAcc) : Promise.resolve(null),
       ])
       setWalletRoles(flags)
 
       const productCount = Number(productCountRaw)
       const productsById: { [key: number]: ProductRow } = {}
       const stagesByProductId: { [key: number]: string } = {}
+      const metaMap: { [key: number]: ProductMetaRow } = {}
+      const hasMetadata = typeof contract.methods.ProductMetadata === 'function'
 
       for (let i = 0; i < productCount; i++) {
         const id = i + 1
         const raw = (await contract.methods.ProductStock(id).call()) as Record<string, unknown>
         productsById[id] = normalizeProduct(raw)
         stagesByProductId[id] = String(await contract.methods.showStage(id).call())
+        if (hasMetadata) {
+          try {
+            const mRaw = (await contract.methods.ProductMetadata(id).call()) as Record<string, unknown>
+            metaMap[id] = normalizeProductMeta(mRaw)
+          } catch {
+            metaMap[id] = emptyProductMeta
+          }
+        } else {
+          metaMap[id] = emptyProductMeta
+        }
       }
 
       setProducts(productsById)
       setProductStages(stagesByProductId)
+      setMetadataById(metaMap)
     } catch (err: unknown) {
       console.error('Error loading blockchain data:', err)
       const parsedError = parseTransactionError(err)
@@ -96,7 +111,9 @@ export default function SupplyMaterials() {
 
   const selectedChainId = parseChainProductId(productId)
   const selectedProduct = selectedChainId ? products[selectedChainId] : undefined
-  const recommendedStep = getNextStepForProduct(selectedProduct)
+  const selectedStageLabel = selectedChainId ? productStages[selectedChainId] : undefined
+  const selectedMeta = selectedChainId ? metadataById[selectedChainId] : undefined
+  const recommendedStep = getNextStepForProduct(selectedProduct, selectedStageLabel)
 
   const activeRoleLabels = useMemo(() => {
     if (!walletRoles) return []
@@ -122,19 +139,52 @@ export default function SupplyMaterials() {
     }
     setIsSubmitting(true)
     try {
-      if (!supplyChain) {
-        showNotification('Contract not ready. Refresh the page.', 'error')
-        return
-      }
+      const { contract: writeContract } = await getContract()
       const account = await getActiveAccount()
       setCurrentAccount(account)
-      const receipt = await supplyChain.methods[methodName](chainId).send({ from: account })
+      const receipt = await writeContract.methods[methodName](chainId).send({ from: account })
       if (receipt) {
         void loadBlockchainData()
         showNotification(successMessage, 'success')
       }
     } catch (err: unknown) {
       console.error('Transaction error:', err)
+      const parsedError = parseTransactionError(err)
+      showNotification(parsedError.message, 'error')
+    } finally {
+      setIsSubmitting(false)
+    }
+  }
+
+  const handleRecallProduct = async (event: React.FormEvent) => {
+    event.preventDefault()
+    const chainId = parseChainProductId(productId)
+    if (chainId === null) {
+      showNotification('Select a valid product ID above before issuing a recall.', 'error')
+      return
+    }
+    const trimmedReason = recallReason.trim()
+    if (!trimmedReason) {
+      showNotification('Enter a reason for recalling this batch.', 'error')
+      return
+    }
+    setIsSubmitting(true)
+    try {
+      const { contract: writeContract } = await getContract()
+      if (typeof writeContract.methods.recallProduct !== 'function') {
+        showNotification('Redeploy the updated SupplyChain contract to use on-chain recall.', 'error')
+        return
+      }
+      const account = await getActiveAccount()
+      setCurrentAccount(account)
+      const receipt = await writeContract.methods.recallProduct(chainId, trimmedReason).send({ from: account })
+      if (receipt) {
+        setRecallReason('')
+        void loadBlockchainData()
+        showNotification('Emergency batch recall recorded permanently on-chain.', 'warning')
+      }
+    } catch (err: unknown) {
+      console.error('Recall error:', err)
       const parsedError = parseTransactionError(err)
       showNotification(parsedError.message, 'error')
     } finally {
@@ -161,6 +211,8 @@ export default function SupplyMaterials() {
     5: 'Step 5 — Mark as sold (Same Seller wallet)',
   }
 
+  const canRecall = Boolean(walletRoles?.isOwner || walletRoles?.isProducer)
+
   return (
     <DashboardPageShell heading="Supply Materials" subheading="Advance products on chain">
       <div className="mx-auto max-w-6xl">
@@ -178,9 +230,6 @@ export default function SupplyMaterials() {
               </div>
             </div>
             <Button type="button" variant="destructive" onClick={() => router.push('/')} className="flex items-center">
-              <svg aria-hidden="true" className="mr-2 h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6" />
-              </svg>
               Home
             </Button>
           </div>
@@ -220,8 +269,8 @@ export default function SupplyMaterials() {
                 <TableHeader>
                   <TableRow>
                     <TableHead>ID</TableHead>
+                    <TableHead>Batch Code</TableHead>
                     <TableHead>Name</TableHead>
-                    <TableHead>Description</TableHead>
                     <TableHead>Current stage</TableHead>
                     <TableHead>Select</TableHead>
                   </TableRow>
@@ -231,15 +280,21 @@ export default function SupplyMaterials() {
                     const chainProductId = Number.parseInt(key, 10)
                     const stage = productStages[chainProductId]
                     const isSelected = selectedChainId === chainProductId
+                    const batch = metadataById[chainProductId]?.batchCode || `BATCH-${chainProductId}`
                     return (
                       <TableRow
                         key={key}
                         onClick={() => setProductId(String(chainProductId))}
                         className={`cursor-pointer transition-colors hover:bg-muted/50 ${isSelected ? 'bg-primary/5' : ''}`}
                       >
-                        <TableCell className="font-semibold">{products[chainProductId].id}</TableCell>
-                        <TableCell className="font-medium">{products[chainProductId].name}</TableCell>
-                        <TableCell className="max-w-xs truncate">{products[chainProductId].description}</TableCell>
+                        <TableCell className="font-semibold">#{products[chainProductId].id}</TableCell>
+                        <TableCell className="font-mono text-xs">{batch}</TableCell>
+                        <TableCell>
+                          <div className="font-medium">{products[chainProductId].name}</div>
+                          <div className="max-w-xs truncate text-xs text-muted-foreground">
+                            {products[chainProductId].description}
+                          </div>
+                        </TableCell>
                         <TableCell>
                           <Badge className={getStageBadgeClass(stage)}>{stage}</Badge>
                         </TableCell>
@@ -275,9 +330,13 @@ export default function SupplyMaterials() {
             </label>
             <Input
               id="supply-product-id"
+              name="productId"
               type="text"
               inputMode="numeric"
               pattern="[0-9]*"
+              autoCorrect="off"
+              autoCapitalize="none"
+              spellCheck={false}
               value={productId}
               onChange={(e) => setProductId(e.target.value)}
               placeholder="e.g. 1"
@@ -286,14 +345,25 @@ export default function SupplyMaterials() {
             {selectedProduct && (
               <div className="rounded-lg border bg-muted/40 p-3 text-sm">
                 <span className="font-semibold text-foreground">
-                  #{selectedProduct.id} — {selectedProduct.name}
+                  #{selectedProduct.id} ({selectedMeta?.batchCode || `BATCH-${selectedProduct.id}`}) —{' '}
+                  {selectedProduct.name}
                 </span>{' '}
-                <span className="text-muted-foreground">({productStages[selectedChainId!]})</span>
-                <p className="mt-1 text-xs font-medium text-primary">
-                  {recommendedStep > 0
-                    ? `Recommended next action: ${stepDescriptions[recommendedStep]}`
-                    : '✓ This product has completed all stages (Sold).'}
-                </p>
+                <span className="text-muted-foreground">({selectedStageLabel})</span>
+                {selectedMeta?.isRecalled ? (
+                  <p className="mt-1 text-xs font-semibold text-destructive">
+                    ⚠ Recalled on-chain ({selectedMeta.recallReason}). Smart Contract permanently blocks further transitions.
+                  </p>
+                ) : selectedStageLabel === 'Expired' ? (
+                  <p className="mt-1 text-xs font-semibold text-destructive">
+                    ⏰ Batch expired. Smart Contract blocks downstream distribution and retail sale.
+                  </p>
+                ) : (
+                  <p className="mt-1 text-xs font-medium text-primary">
+                    {recommendedStep > 0
+                      ? `Recommended next action: ${stepDescriptions[recommendedStep]}`
+                      : '✓ This product has completed all stages (Sold).'}
+                  </p>
+                )}
               </div>
             )}
           </CardContent>
@@ -309,7 +379,7 @@ export default function SupplyMaterials() {
             }`}
           >
             <div className="mb-4 flex items-center">
-              <div className="mr-4 flex h-12 w-12 items-center justify-center rounded-xl bg-blue-500 text-white shadow-lg font-bold">
+              <div className="mr-4 flex h-12 w-12 items-center justify-center rounded-xl bg-blue-500 font-bold text-white shadow-lg">
                 1
               </div>
               <div className="flex-1">
@@ -339,7 +409,7 @@ export default function SupplyMaterials() {
             }`}
           >
             <div className="mb-4 flex items-center">
-              <div className="mr-4 flex h-12 w-12 items-center justify-center rounded-xl bg-green-500 text-white shadow-lg font-bold">
+              <div className="mr-4 flex h-12 w-12 items-center justify-center rounded-xl bg-green-500 font-bold text-white shadow-lg">
                 2
               </div>
               <div className="flex-1">
@@ -369,7 +439,7 @@ export default function SupplyMaterials() {
             }`}
           >
             <div className="mb-4 flex items-center">
-              <div className="mr-4 flex h-12 w-12 items-center justify-center rounded-xl bg-purple-500 text-white shadow-lg font-bold">
+              <div className="mr-4 flex h-12 w-12 items-center justify-center rounded-xl bg-purple-500 font-bold text-white shadow-lg">
                 3
               </div>
               <div className="flex-1">
@@ -399,7 +469,7 @@ export default function SupplyMaterials() {
             }`}
           >
             <div className="mb-4 flex items-center">
-              <div className="mr-4 flex h-12 w-12 items-center justify-center rounded-xl bg-orange-500 text-white shadow-lg font-bold">
+              <div className="mr-4 flex h-12 w-12 items-center justify-center rounded-xl bg-orange-500 font-bold text-white shadow-lg">
                 4
               </div>
               <div className="flex-1">
@@ -431,7 +501,7 @@ export default function SupplyMaterials() {
             }`}
           >
             <div className="mb-4 flex items-center">
-              <div className="mr-4 flex h-12 w-12 items-center justify-center rounded-xl bg-red-500 text-white shadow-lg font-bold">
+              <div className="mr-4 flex h-12 w-12 items-center justify-center rounded-xl bg-red-500 font-bold text-white shadow-lg">
                 5
               </div>
               <div className="flex-1">
@@ -451,6 +521,46 @@ export default function SupplyMaterials() {
               </Button>
             </form>
           </div>
+
+          {/* Quality Control: Emergency On-Chain Recall */}
+          <Card className="border-destructive/35 bg-destructive/5 shadow-sm">
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2 text-lg text-destructive">
+                <AlertTriangle aria-hidden="true" className="h-5 w-5" />
+                Quality Control — Emergency On-Chain Recall
+              </CardTitle>
+            </CardHeader>
+            <CardContent>
+              <p className="mb-4 text-sm text-muted-foreground">
+                Contract Owner or the originating Producer can permanently flag a defective or contaminated batch on the
+                blockchain. Once recalled, Smart Contract modifiers immediately block any further supply or retail sales
+                and warn consumers scanning the QR code.
+              </p>
+              <form onSubmit={handleRecallProduct} className="flex flex-col gap-3 sm:flex-row">
+                <div className="flex-1">
+                  <label htmlFor="recall-reason" className="sr-only">
+                    Recall Reason
+                  </label>
+                  <Input
+                    id="recall-reason"
+                    name="recallReason"
+                    type="text"
+                    value={recallReason}
+                    onChange={(e) => setRecallReason(e.target.value)}
+                    placeholder="Reason for recall (e.g., Cold-chain breach or packaging defect)"
+                    disabled={!canRecall || isSubmitting || Boolean(selectedMeta?.isRecalled)}
+                  />
+                </div>
+                <Button
+                  type="submit"
+                  variant="destructive"
+                  disabled={!canRecall || isSubmitting || Boolean(selectedMeta?.isRecalled)}
+                >
+                  {selectedMeta?.isRecalled ? 'Batch Already Recalled' : 'Recall Selected Batch'}
+                </Button>
+              </form>
+            </CardContent>
+          </Card>
         </div>
       </div>
     </DashboardPageShell>

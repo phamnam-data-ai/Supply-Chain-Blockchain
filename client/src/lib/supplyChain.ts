@@ -21,6 +21,30 @@ export type ProductTimelineRow = {
   soldAt: number
 }
 
+export type ProductMetaRow = {
+  batchCode: string
+  expiryDate: number
+  dataHash: string
+  isRecalled: boolean
+  recallReason: string
+  recalledAt: number
+}
+
+export type StageTxProof = {
+  txHash: string
+  blockNumber: number
+}
+
+export type ProductEventProofs = {
+  created?: StageTxProof
+  supplied?: StageTxProof
+  processed?: StageTxProof
+  distributed?: StageTxProof
+  listed?: StageTxProof
+  sold?: StageTxProof
+  recalled?: StageTxProof
+}
+
 export const emptyProductTimeline: ProductTimelineRow = {
   createdByProducerId: 0,
   createdAt: 0,
@@ -30,6 +54,17 @@ export const emptyProductTimeline: ProductTimelineRow = {
   listedAt: 0,
   soldAt: 0,
 }
+
+export const emptyProductMeta: ProductMetaRow = {
+  batchCode: '',
+  expiryDate: 0,
+  dataHash: '',
+  isRecalled: false,
+  recallReason: '',
+  recalledAt: 0,
+}
+
+const ZERO_BYTES32 = '0x0000000000000000000000000000000000000000000000000000000000000000'
 
 export function normalizeProduct(raw: Record<string, unknown>): ProductRow {
   const num = (v: unknown) => String(v ?? '0')
@@ -59,6 +94,80 @@ export function normalizeTimeline(raw: Record<string, unknown> | null | undefine
   }
 }
 
+export function normalizeProductMeta(raw: Record<string, unknown> | null | undefined): ProductMetaRow {
+  if (!raw) return emptyProductMeta
+  const rawHash = String(raw.dataHash ?? raw[2] ?? '')
+  return {
+    batchCode: String(raw.batchCode ?? raw[0] ?? ''),
+    expiryDate: Number(raw.expiryDate ?? raw[1] ?? 0),
+    dataHash: rawHash && rawHash !== ZERO_BYTES32 ? rawHash : '',
+    isRecalled: Boolean(raw.isRecalled ?? raw[3] ?? false),
+    recallReason: String(raw.recallReason ?? raw[4] ?? ''),
+    recalledAt: Number(raw.recalledAt ?? raw[5] ?? 0),
+  }
+}
+
+type EventLogLike = {
+  event?: string
+  transactionHash?: string
+  blockNumber?: bigint | number | string
+  returnValues?: Record<string, unknown>
+}
+
+type PastEventsContract = {
+  getPastEvents: (
+    event: string,
+    options: { fromBlock: number; toBlock: string },
+  ) => Promise<(string | EventLogLike)[]>
+}
+
+/** Reads Solidity event logs to extract real Transaction Hashes & Block Numbers for each stage. */
+export async function fetchProductEventProofs(
+  contract: unknown,
+  productId: number,
+): Promise<ProductEventProofs> {
+  const proofs: ProductEventProofs = {}
+  try {
+    const c = contract as PastEventsContract
+    if (typeof c.getPastEvents !== 'function') return proofs
+
+    const logs = await c.getPastEvents('allEvents', { fromBlock: 0, toBlock: 'latest' })
+    let sawFirstForSale = false
+
+    for (const item of logs) {
+      if (typeof item === 'string' || !item?.returnValues) continue
+      const pid = Number(item.returnValues.productId ?? -1)
+      if (pid !== productId || !item.transactionHash) continue
+
+      const proof: StageTxProof = {
+        txHash: String(item.transactionHash),
+        blockNumber: Number(item.blockNumber ?? 0),
+      }
+
+      if (item.event === 'ProductAdded') {
+        proofs.created = proof
+      } else if (item.event === 'ProductRecalled') {
+        proofs.recalled = proof
+      } else if (item.event === 'ProductStageUpdated') {
+        const st = Number(item.returnValues.stage ?? -1)
+        if (st === 1) proofs.supplied = proof
+        else if (st === 2) proofs.processed = proof
+        else if (st === 3) {
+          if (!sawFirstForSale) {
+            proofs.distributed = proof
+            sawFirstForSale = true
+          } else {
+            proofs.listed = proof
+          }
+        } else if (st === 4) proofs.sold = proof
+      }
+    }
+  } catch {
+    // Gracefully return partial/empty proofs if provider does not support log queries
+  }
+  return proofs
+}
+
 /** Formats an on-chain Unix timestamp (seconds) into a concise local date/time string. */
 export function formatChainTimestamp(unixSeconds: number | string | undefined): string | null {
   const sec = Number(unixSeconds ?? 0)
@@ -66,6 +175,15 @@ export function formatChainTimestamp(unixSeconds: number | string | undefined): 
   return new Intl.DateTimeFormat(undefined, {
     dateStyle: 'medium',
     timeStyle: 'short',
+  }).format(new Date(sec * 1000))
+}
+
+/** Formats an on-chain Unix timestamp (seconds) into a calendar date string (for expiry dates). */
+export function formatChainDate(unixSeconds: number | string | undefined): string | null {
+  const sec = Number(unixSeconds ?? 0)
+  if (!Number.isFinite(sec) || sec <= 0) return null
+  return new Intl.DateTimeFormat(undefined, {
+    dateStyle: 'medium',
   }).format(new Date(sec * 1000))
 }
 
@@ -84,9 +202,19 @@ export function shortenAddress(addr: string): string {
   return `${addr.slice(0, 6)}…${addr.slice(-4)}`
 }
 
+/** Shortens a 32-byte transaction or certificate hash like 0x8f3c12a0…91a2. */
+export function shortenHash(hash: string): string {
+  if (!hash || hash.length < 18) return hash
+  return `${hash.slice(0, 10)}…${hash.slice(-6)}`
+}
+
 /** Badge styles for `showStage()` labels from the contract. */
 export function getStageBadgeClass(stageLabel: string): string {
   const label = stageLabel ?? ''
+  if (label.includes('Recalled'))
+    return 'border border-red-500/40 bg-red-500/15 text-red-700 dark:text-red-300 font-semibold'
+  if (label.includes('Expired'))
+    return 'border border-rose-500/40 bg-rose-500/15 text-rose-700 dark:text-rose-300 font-semibold'
   if (label.includes('Created'))
     return 'border border-blue-500/30 bg-blue-500/15 text-blue-700 dark:text-blue-300'
   if (label.includes('Processing'))

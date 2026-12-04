@@ -378,9 +378,10 @@ The `SupplyChain.sol` smart contract implements an end-to-end traceable supply c
 ### Key Functions
 
 - `addSupplier()`, `addProducer()`, `addDistributor()`, `addSeller()`: Register participants (Owner only)
-- `addProduct()`: Create new product batches (Producer only)
-- `supplyProduct()`, `processProduct()`, `distributeProduct()`, `listForSale()`, `markProductSold()`: Progress products through stages and record `block.timestamp`
-- `showStage()`: Get human-readable stage label of a product
+- `addProduct()`, `addProductWithDetails()`: Create new product batches with lot codes, optional expiry timestamps, and on-chain `keccak256` certificate hashes (Producer only)
+- `supplyProduct()`, `processProduct()`, `distributeProduct()`, `listForSale()`, `markProductSold()`: Progress products through stages, enforce active/non-expired/non-recalled checks (`checkProductActive`), and record `block.timestamp`
+- `recallProduct()`: Permanently flag a defective batch on-chain and freeze further supply/sales (Owner or Creator Producer)
+- `showStage()`: Get human-readable stage label of a product (including `Recalled` and `Expired`)
 - `getActorRoles()`: Query all assigned roles for a wallet address in one call
 
 ![Smart Contract Flow](https://raw.githubusercontent.com/faizack619/Supply-Chain-Gode-Blockchain/master/client/public/Supply%20Chain%20Design%20(1).png)

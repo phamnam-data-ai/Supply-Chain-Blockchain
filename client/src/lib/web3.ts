@@ -60,11 +60,9 @@ export const getActiveAccount = async (): Promise<string> => {
     throw new Error('MetaMask is not installed. Please install MetaMask to connect a wallet.')
   }
 
-  // First try without prompting the user.
   const existing = (await window.ethereum.request({ method: 'eth_accounts' })) as string[]
   if (existing && existing.length > 0) return existing[0]
 
-  // If not connected yet, request access (deduplicated so MetaMask never throws -32002).
   const requested = await requestAccountsOnce(window.ethereum)
   if (requested && requested.length > 0) return requested[0]
 
@@ -95,7 +93,6 @@ export const getContract = async () => {
     throw new Error('Web3 provider could not be initialized.')
   }
 
-  // Use EIP-155 chainId (NOT "network id") to match deployments.json keys.
   const chainId = await web3.eth.getChainId()
   const chainIdStr = chainId.toString()
   const networks = deployments.networks as Record<string, { SupplyChain?: { address?: string } }>
@@ -104,7 +101,7 @@ export const getContract = async () => {
   if (networkData?.SupplyChain?.address) {
     const abi = SupplyChainArtifact.abi as unknown as AbiFragment[]
     const contract = new web3.eth.Contract(abi, networkData.SupplyChain.address)
-    return { contract, web3, chainId: chainIdStr, address: networkData.SupplyChain.address }
+    return { contract, web3, chainId: chainIdStr, address: networkData.SupplyChain.address, isReadOnlyRpc: false }
   }
 
   const availableNetworks = Object.keys(deployments.networks).join(', ')
@@ -114,6 +111,58 @@ export const getContract = async () => {
       `Please switch MetaMask to one of these networks or deploy the contract to chainId ${chainIdStr}.\n\n` +
       `To deploy: cd backend && npx hardhat run scripts/deploy.ts --network ganache`,
   )
+}
+
+/**
+ * Read-only contract instance for public consumer verification (Dashboard & Track Materials).
+ * Uses injected wallet if available on a deployed chain; otherwise falls back to direct HTTP RPC
+ * so consumers scanning a QR code do not need MetaMask installed.
+ */
+export const getReadOnlyContract = async () => {
+  const abi = SupplyChainArtifact.abi as unknown as AbiFragment[]
+  const networks = deployments.networks as Record<string, { SupplyChain?: { address?: string } }>
+
+  if (typeof window !== 'undefined' && window.ethereum) {
+    try {
+      const walletWeb3 = new Web3(window.ethereum)
+      const chainIdStr = (await walletWeb3.eth.getChainId()).toString()
+      const addr = networks[chainIdStr]?.SupplyChain?.address
+      if (addr) {
+        const code = await walletWeb3.eth.getCode(addr)
+        if (code && code !== '0x' && code !== '0x0') {
+          const contract = new walletWeb3.eth.Contract(abi, addr)
+          return { contract, web3: walletWeb3, chainId: chainIdStr, address: addr, isReadOnlyRpc: false }
+        }
+      }
+    } catch {
+      // Fall through to HTTP RPC endpoints
+    }
+  }
+
+  const candidateUrls = [
+    process.env.NEXT_PUBLIC_RPC_URL,
+    'http://127.0.0.1:7545',
+    'http://127.0.0.1:8545',
+  ].filter((u): u is string => Boolean(u))
+
+  for (const rpcUrl of candidateUrls) {
+    try {
+      const rpcWeb3 = new Web3(rpcUrl)
+      const chainIdStr = (await rpcWeb3.eth.getChainId()).toString()
+      const addr = networks[chainIdStr]?.SupplyChain?.address
+      if (addr) {
+        const code = await rpcWeb3.eth.getCode(addr)
+        if (code && code !== '0x' && code !== '0x0') {
+          const contract = new rpcWeb3.eth.Contract(abi, addr)
+          return { contract, web3: rpcWeb3, chainId: chainIdStr, address: addr, isReadOnlyRpc: true }
+        }
+      }
+    } catch {
+      // Try next candidate RPC URL
+    }
+  }
+
+  return getContract()
 }
 
 export const switchToNetwork = async (chainId: string | number) => {

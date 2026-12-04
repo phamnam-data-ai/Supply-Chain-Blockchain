@@ -11,7 +11,7 @@ import { DashboardSkeleton } from "@/components/dashboard/dashboard-skeleton";
 import { FlowTable } from "@/components/dashboard/flow-table";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { getContract } from "@/lib/web3";
+import { getReadOnlyContract } from "@/lib/web3";
 import { parseTransactionError } from "@/lib/errorUtils";
 import { showNotification } from "@/components/Notification";
 
@@ -83,7 +83,7 @@ export default function Home() {
     try {
       setIsLoading(true);
       setConnectionHint(null);
-      const { contract } = await getContract();
+      const { contract } = await getReadOnlyContract();
 
       const [productCtr, supplierCtr, producerCtr, distributorCtr, sellerCtr] = await Promise.all([
         contract.methods.productCtr().call(),

@@ -188,6 +188,38 @@ export const parseTransactionError = (err: unknown): ParsedError => {
   const rawMessage = extractErrorMessage(err)
   const lowerMessage = rawMessage.toLowerCase()
 
+  if (lowerMessage.includes('product recalled') || lowerMessage.includes('already recalled')) {
+    return {
+      message: lowerMessage.includes('already recalled')
+        ? 'This batch has already been recalled on-chain.'
+        : 'Smart Contract blocked this transaction: this product batch has been recalled.',
+      type: 'validation',
+    }
+  }
+
+  if (lowerMessage.includes('product expired') || lowerMessage.includes('expiry must be in future')) {
+    return {
+      message: lowerMessage.includes('future')
+        ? 'Expiry date must be set in the future.'
+        : 'Smart Contract blocked this transaction: this product batch has passed its expiry date.',
+      type: 'validation',
+    }
+  }
+
+  if (lowerMessage.includes('only owner or creator producer')) {
+    return {
+      message: 'Only the contract owner or the producer who created this batch can issue an on-chain recall.',
+      type: 'permission',
+    }
+  }
+
+  if (lowerMessage.includes('recall reason required')) {
+    return {
+      message: 'Please provide a clear reason before issuing a batch recall.',
+      type: 'validation',
+    }
+  }
+
   if (lowerMessage.includes('already registered')) {
     return {
       message: 'This wallet address is already registered for that role.',
